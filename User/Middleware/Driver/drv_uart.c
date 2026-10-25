@@ -235,6 +235,11 @@ int UART_Port_Printf(UART_PortObject *port, const char *fmt, ...)
   ret = vsnprintf(s_print_buf, sizeof(s_print_buf), fmt, ap);
   va_end(ap);
 
+  if (!have_mutex)
+  {
+    __set_PRIMASK(primask);
+  }
+
   if (ret >= 0)
   {
     if ((size_t)ret >= sizeof(s_print_buf))
@@ -256,10 +261,6 @@ int UART_Port_Printf(UART_PortObject *port, const char *fmt, ...)
   if (have_mutex)
   {
     (void)osMutexRelease(s_print_mutex);
-  }
-  else
-  {
-    __set_PRIMASK(primask);
   }
 
   return ret;

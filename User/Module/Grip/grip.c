@@ -82,19 +82,19 @@ void Grip_Init(void)
 
   s_z_angle   = GRIP_Z_SAFE_DEG;
   s_z_busy    = 0U;
-  s_jaw_angle = GRIP_JAW_OPEN_DEG;
-  s_jaw_open  = 1U;
-  s_jaw_force = 0U;
+  s_jaw_angle = GRIP_JAW_CLOSE_DEG;
+  s_jaw_open  = 0U;
+  s_jaw_force = 100U;
   s_jaw_busy  = 0U;
   s_inited    = 1U;
 
-  /* 上电姿态: Z 抬起不挡 XY 行程, 夹爪张开(与 host_comm 上报初值"0=开"一致) */
+  /* 上电姿态: Z 抬起不挡 XY 行程, 夹爪闭合(0°)防移动碰撞 */
   (void)Grip_MoveZ(GRIP_Z_SAFE_DEG);
-  (void)Grip_Open();
+  (void)Grip_Close(100U);
 }
 
 /**
-  * @brief  Z 轴移动到绝对角度(越界钳位, 与 servo 层钳位口径一致)
+  * @brief  Z 轴移动到绝对角度(越界钳位到 [0, 180°])
   */
 Grip_Result_e Grip_MoveZ(uint16_t angle)
 {
@@ -103,12 +103,12 @@ Grip_Result_e Grip_MoveZ(uint16_t angle)
     return GRIP_ERR_NOT_INIT;
   }
 
-  if (angle > SERVO_ANGLE_270_MAX)
+  if (angle > GRIP_Z_MAX_DEG)
   {
-    angle = SERVO_ANGLE_270_MAX;
+    angle = GRIP_Z_MAX_DEG;
   }
 
-  Servo_SetAngle_270(GRIP_Z_SERVO_CH, (int16_t)angle);
+  Servo_SetAngle_180(GRIP_Z_SERVO_CH, (int16_t)angle);
   s_z_angle = angle;
   Grip_ArmTimer(&s_z_busy_until, &s_z_busy, GRIP_Z_MOVE_MS);
   return GRIP_OK;
@@ -169,23 +169,12 @@ Grip_Result_e Grip_Close(uint8_t force)
 }
 
 /**
-  * @brief  力度 -> 闭合角度: 行程比例 = FLOOR + (1-FLOOR)×force/100
+  * @brief  力度 -> 闭合角度: 夹爪仅有闭合(0°)与张开(270°)两种状态
   */
 uint16_t Grip_CloseAngle(uint8_t force)
 {
-  float frac;
-  float deg;
-
-  if (force > 100U)
-  {
-    force = 100U;
-  }
-
-  frac = GRIP_JAW_FORCE_FLOOR +
-         (1.0f - GRIP_JAW_FORCE_FLOOR) * ((float)force / 100.0f);
-  deg = (float)GRIP_JAW_OPEN_DEG +
-        ((float)GRIP_JAW_CLOSE_DEG - (float)GRIP_JAW_OPEN_DEG) * frac;
-  return (uint16_t)deg;
+  (void)force;
+  return GRIP_JAW_CLOSE_DEG; /* 闭合固定为 0° */
 }
 
 bool Grip_ZIsBusy(void)

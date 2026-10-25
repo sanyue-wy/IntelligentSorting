@@ -72,10 +72,10 @@ extern "C" {
 /*  电机映射 (CoreXY: A = X+Y 电机, B = X-Y 电机)                               */
 /* ========================================================================== */
 
-#define MS_XY_MOTOR_A_ADDR  1U    /* A 电机(Emm_V5 地址)                      */
-#define MS_XY_MOTOR_B_ADDR  2U    /* B 电机                                    */
-#define MS_XY_MOTOR_A_SIGN  (+1)  /* 皮带/接线反向时装反, 改为 (-1)            */
-#define MS_XY_MOTOR_B_SIGN  (+1)
+#define MS_XY_MOTOR_A_ADDR  2U    /* A 电机(Emm_V5 地址, X反向对调 A/B 并取反) */
+#define MS_XY_MOTOR_B_ADDR  1U    /* B 电机                                    */
+#define MS_XY_MOTOR_A_SIGN  (-1)  /* 皮带/接线反向时装反, 改为 (-1)            */
+#define MS_XY_MOTOR_B_SIGN  (-1)
 
 /* ========================================================================== */
 /*  执行器参数                                                                 */
@@ -98,9 +98,9 @@ extern "C" {
    而不是静默裁剪) */
 #define MS_XY_LIMITS_ENABLE 0
 #define MS_XY_X_MIN   0.0f
-#define MS_XY_X_MAX   100.0f
+#define MS_XY_X_MAX   143.0f
 #define MS_XY_Y_MIN   0.0f
-#define MS_XY_Y_MAX   100.0f
+#define MS_XY_Y_MAX   195.0f
 
 /* Init 时是否把两电机当前编码器位置清零并定为 (0,0) 原点。
    1: 上电坐标系自洽(电机不动, 只重定义计数), 开箱即用

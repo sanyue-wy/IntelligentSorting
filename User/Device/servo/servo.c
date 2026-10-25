@@ -108,6 +108,35 @@ void Servo_SetAngle_135(uint32_t channel, int16_t angle)
 }
 
 /**
+  * @brief  0~180° 舵机角度控制(专用于 Z 轴升降舵机)
+  * @param  channel 逻辑通道 SERVO_CH_1/2/3 或底层 TIM_CHANNEL_x
+  * @param  angle   角度, 0 ~ 180 度(超限自动钳位, 负值钳到 0)
+  *                 0°→500µs, 90°→1500µs(中位), 180°→2500µs
+  */
+void Servo_SetAngle_180(uint32_t channel, int16_t angle)
+{
+  int32_t offset;
+  uint32_t pulse_us;
+  uint8_t idx = Servo_ChannelToIndex(channel);
+
+  /* 非法通道直接返回 */
+  if (idx >= 3U)
+  {
+    return;
+  }
+
+  /* 限制角度范围 0 ~ 180 */
+  if (angle > SERVO_ANGLE_180_MAX) angle = SERVO_ANGLE_180_MAX;
+  if (angle < 0)                   angle = 0;
+
+  /* 线性映射: 0°(500µs) ~ 90°(1500µs) ~ 180°(2500µs), 全程按有符号运算 */
+  offset   = (int32_t)angle * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US) / SERVO_ANGLE_180_MAX;
+  pulse_us = (uint32_t)((int32_t)SERVO_MIN_US + offset);
+
+  PWM_Channel_SetPulse(&s_servo_ch[idx], pulse_us);
+}
+
+/**
   * @brief  0~270° 舵机角度控制(同一行程的另一种角度原点约定)
   * @param  channel 逻辑通道 SERVO_CH_1/2/3 或底层 TIM_CHANNEL_x
   * @param  angle   角度, 0 ~ 270 度(超限自动钳位, 负值钳到 0)

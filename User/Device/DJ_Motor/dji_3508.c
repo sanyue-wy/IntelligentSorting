@@ -71,8 +71,8 @@ float TDPID_Calc(TDPID_t *c, float measure, float ref)
     return 0.0f;
   }
   c->pid.MaxOut = c->max_out; /* 每拍同步限幅(DJ_SetAngle 可在线改写 max_out) */
-  float smoothed_ref = TD_Calculate(&c->td, ref);
-  c->out = PID_Calculate(&c->pid, measure, smoothed_ref);
+  /* 经典普通双环 PID: 角度直通输入位置环, 消除 TD 跟踪滞后与启动无力 */
+  c->out = PID_Calculate(&c->pid, measure, ref);
   return c->out;
 }
 
@@ -105,6 +105,8 @@ static void DJ_CAN_Callback(CAN_BusObject *bus, CAN_RxHeaderTypeDef *header, uin
     Motors[i]->angle     = (uint16_t)((data[0] << 8) | data[1]);
     Motors[i]->speed     = (int16_t)((data[2] << 8) | data[3]);
     Motors[i]->current   = (int16_t)((data[4] << 8) | data[5]);
+    Motors[i]->temperature = data[6];                       /* degC */
+    Motors[i]->voltage     = (int16_t)(((data[6] << 8) | data[7]) >> 8); /* V */
 
     Motors[i]->no_rx_count = 0; /* 收到 CAN 帧, 清零超时计数 */
 
@@ -166,8 +168,8 @@ void DJ_Init(DJ_Motor_t *motor, uint8_t Motor_ID, DJ_MotorType_e Motor_Type, DJ_
       /* 速度环 */
       PID_Init(&motor->PID_Speed, 5.0f, 0.5f, 0.0f, 16000.0f, 1000.0f, DJ_CTRL_PERIOD);
       motor->PID_Speed.Improve |= PID_IMPROVE_INTEGRAL_LIMIT;
-      /* 角度环(TD+PID) */
-      TDPID_Init(&motor->PID_Angle, 150.0f, 0.5f, 10.0f, 5000.0f, 50.0f, DJ_CTRL_PERIOD, 300.0f);
+      /* 经典双环位置环: 纯 P + 极微积分防静差, 移除 Kd 避免反向阻尼 */
+      TDPID_Init(&motor->PID_Angle, 150.0f, 0.1f, 0.0f, 5000.0f, 100.0f, DJ_CTRL_PERIOD, 300.0f);
       /* 角度环输出 -> 速度环 */
       PID_Init(&motor->PID_SpeedOfAngle, 5.0f, 0.0f, 0.0f, 16000.0f, 500.0f, DJ_CTRL_PERIOD);
       motor->PID_SpeedOfAngle.Improve |= PID_IMPROVE_INTEGRAL_LIMIT;
@@ -177,8 +179,10 @@ void DJ_Init(DJ_Motor_t *motor, uint8_t Motor_ID, DJ_MotorType_e Motor_Type, DJ_
       motor->dec = M3508_DEC;
       PID_Init(&motor->PID_Speed, 5.0f, 0.5f, 0.0f, 16000.0f, 1000.0f, DJ_CTRL_PERIOD);
       motor->PID_Speed.Improve |= PID_IMPROVE_INTEGRAL_LIMIT;
-      TDPID_Init(&motor->PID_Angle, 100.0f, 0.3f, 5.0f, 9000.0f, 50.0f, DJ_CTRL_PERIOD, 300.0f);
-      PID_Init(&motor->PID_SpeedOfAngle, 5.0f, 0.0f, 0.0f, 16000.0f, 200.0f, DJ_CTRL_PERIOD);
+      /* 经典双环位置环: 纯 P 控制 */
+      TDPID_Init(&motor->PID_Angle, 120.0f, 0.1f, 0.0f, 6000.0f, 300.0f, DJ_CTRL_PERIOD, 300.0f);
+      /* 角度环内层速度环: Kp=5.0, Ki=0.0, Kd=0.0, MaxOut=16000, Limit=500 */
+      PID_Init(&motor->PID_SpeedOfAngle, 5.0f, 0.0f, 0.0f, 16000.0f, 500.0f, DJ_CTRL_PERIOD);
       motor->PID_SpeedOfAngle.Improve |= PID_IMPROVE_INTEGRAL_LIMIT;
     }
   }

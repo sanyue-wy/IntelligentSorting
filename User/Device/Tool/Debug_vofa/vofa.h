@@ -40,6 +40,8 @@ extern "C" {
 /**
   * @brief  在线调参的参数暂存(命令解析先写这里, 再推送到绑定对象)
   * @note   P1/I1/D1 = 速度环; P2/I2/D2 = 位置环(参考实现中注释与字段是交叉的, 此处已理顺)
+  * @note   调参层按"一次只调一环"绑定: 未绑定的一侧, 对应命令只改这里的暂存,
+  *         不会误推到电机上正在跑的另一个环
   */
 typedef struct
 {
@@ -51,6 +53,8 @@ typedef struct
   float position_kd;  /* D2 */
   float speed_target; /* Spe */
   float angle_target; /* Ang */
+  float limit;        /* MAX: 被绑环的输出上限, 语义随绑定对象(限速 r/min 或限流 mA) */
+  float run_flag;     /* GO=1 运行 / STP=0 停机(无参命令, 见 s_cmd_map) */
 } Vofa_Para_t;
 
 /**
@@ -66,6 +70,7 @@ typedef struct
   PID_Controller_t *position_pid;  /* 位置环 PID */
   float            *speed_target;  /* 速度目标值变量地址 */
   float            *angle_target;  /* 角度目标值变量地址 */
+  float            *limit_out;     /* 被调环的输出上限地址(角度环限速 / 速度环限流) */
 
   /* 命令帧装配状态 */
   uint8_t           rx_line;
@@ -92,14 +97,18 @@ void Vofa_Init(Vofa_t *v, UART_PortObject *port);
 
 /**
   * @brief  绑定速度环: 目标命令 Spe 生效到 *target, P1/I1/D1 生效到 pid
-  * @note   绑定时把 pid 当前增益回填到暂存, 保证没收到命令前不会推送旧值/零值
+  * @param  limit MAX 命令生效的输出上限地址(通常是 &pid->MaxOut); 可为 NULL
+  * @note   绑定时把 pid 当前增益回填到暂存, 保证没收到命令前不会推送旧值/零值;
+  *         同时清掉位置环绑定 —— 一次只调一环, 免得 P2 误改内环参数
   */
-void Vofa_BindSpeedPid(Vofa_t *v, PID_Controller_t *pid, float *target);
+void Vofa_BindSpeedPid(Vofa_t *v, PID_Controller_t *pid, float *target, float *limit);
 
 /**
   * @brief  绑定位置环: 目标命令 Ang 生效到 *target, P2/I2/D2 生效到 pid
+  * @param  limit MAX 命令生效的输出上限地址(通常是 &motor->PID_Angle.max_out); 可为 NULL
+  * @note   绑定时把 pid 当前增益回填到暂存, 同样会清掉速度环绑定
   */
-void Vofa_BindPositionPid(Vofa_t *v, PID_Controller_t *pid, float *target);
+void Vofa_BindPositionPid(Vofa_t *v, PID_Controller_t *pid, float *target, float *limit);
 
 /**
   * @brief  串口接收回调(挂到 UART_RxCallback_t, 中断上下文执行)

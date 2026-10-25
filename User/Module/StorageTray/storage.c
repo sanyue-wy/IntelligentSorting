@@ -130,6 +130,7 @@ static void Storage_Stop(void)
     s_motor->setAngle = (float)s_motor->total_angle; /* 防恢复角度模式时突跳 */
     s_motor->setSpeed = 0.0f;
     s_motor->mode     = SPEED_MODE;
+    s_motor->PID_Angle.pid.DeadBand = 0.0f;          /* 清死区, 下次 Start 重新下发 */
   }
 }
 
@@ -179,7 +180,12 @@ static Storage_Result_e Storage_Start(float angle)
   s_move_start  = SysTime_GetMs();
   s_state       = STORAGE_MOVING;
 
-  /* 角度环(TD+PID) -> 速度环 -> 电流, 全部在 DJ_MotorRun 3ms 里跑 */
+  /* 角度环(TD+PID) -> 速度环 -> 电流, 全部在 DJ_MotorRun 3ms 里跑。
+     死区随目标一起下发: 收尾进入死区后输出归零、不再抖动 */
+  if (s_motor != NULL)
+  {
+    s_motor->PID_Angle.pid.DeadBand = STORAGE_ANGLE_DEADBAND;
+  }
   DJ_SetAngle(s_motor, angle, STORAGE_SPEED_RPM);
   return STORAGE_OK;
 }
@@ -391,10 +397,16 @@ Storage_State_e Storage_GetState(void)
       }
       else if ((SysTime_GetMs() - s_ok_since) >= STORAGE_ARRIVE_HOLD_MS)
       {
-        /* 稳定到位: 锁存当前槽位, 卸力(角度环自带保持, 清零只去静差扭矩) */
+        /* 稳定到位: 锁存当前槽位, 维持角度闭环保持精确位置。
+           死区已把目标拉到实测值(见 Storage_Start), 此时闭环输出为 0,
+           盘静止在容差内不抖 */
         s_state    = STORAGE_IDLE;
         s_cur_slot = s_tgt_slot;
-        Storage_Stop();
+        if (s_motor != NULL)
+        {
+          s_motor->setAngle = s_tgt_angle;
+          s_motor->mode     = ANGLE_MODE;
+        }
         return s_state;
       }
     }

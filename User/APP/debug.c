@@ -16,7 +16,8 @@
  *   第3层 usb_debug       USB CDC 虚拟串口
  *   第4层 vofa_debug      VOFA+ 波形 + 在线调参
  *   第5层 stepmotor_debug ZDT 步进电机(依赖 CAN1, 电机会动!)
- *   第6层 dji_motor_debug DJI 3508: 等反馈 -> 速度正反 -> 角度±360°(电机会转!)
+ *   第6层 dji_motor_debug DJI 3508: 1s转60度闭环检测(6步x60°=360°往复回零, 电机会转!)
+ *   第6.1层 dji_vofa_debug DJI 3508 VOFA+ 位置闭环 PID 在线调参(电机会转!)
  *   第7层 servo_debug     舵机 0~270° 扫描: 上扫/下扫 + 越界钳位核对(舵机会动!)
  *   第10层 grip_debug     夹爪机构(双舵机): Z 轴升降 + 开合, 逐通道脉宽核对(舵机会动!)
  *   第11层 storage_debug  旋转储物盘(3508 直驱): 6 格逐格转位 + 最短路径核对(电机会转!)
@@ -48,7 +49,7 @@ static volatile StepTestState_t s_step_state = ST_IDLE;
 static uint32_t s_step_tick = 0;
 #endif
 
-#if can_debug==1 || stepmotor_debug==1
+#if can_debug==1 || stepmotor_debug==1 || dji_motor_debug==1
 static struct {
     volatile uint32_t count;    /* 收到帧总数 */
     volatile uint16_t id;       /* 最后一帧 ID */
@@ -58,21 +59,155 @@ static struct {
 #endif
 
 #if dji_motor_debug==1
-#define DJ_TEST_MOTOR   (&DJ_Motor3508[0]) /* 被测电机实例 */
-#define DJ_TEST_ID      1                  /* 电机编号 1~4: 反馈帧 0x201~0x204, 电流走 0x200 低4路 */
-#define DJ_TEST_SPEED   1000.0f            /* 速度测试值 (电机侧 r/min, 输出轴约 /19) */
+/* ---- 第6层 dji_motor_debug: DJI 3508 1s 转 60 度位置闭环自检 ----
+   机构: 3508 经减速比约 19.2 驱动负载(如 6 格储物盘, 每格 60°)。
+   测试流程:
+     1. 等待 CAN1 0x201 首帧反馈, 捕获当前机械位置为 0.0° 基准原点;
+     2. 正向步进: 每 1000ms (1s) 转 +60°, 依次达到 60°->120°->180°->240°->300°->360°;
+     3. 360° 顶端保持 1s (检查 6 步累计到位误差与锁死稳定性);
+     4. 反向步进: 每 1000ms (1s) 转 -60°, 依次回到 300°->240°->180°->120°->60°->0° (防绞线);
+     5. 0° 原点保持 1s, 汇总整轮自检结果, 自动开始下一轮往复循环。
+*/
+#define DJ_TEST_MOTOR          (&DJ_Motor3508[0]) /* 被测电机实例(默认 1 号电机) */
+#define DJ_TEST_ID             1                  /* 电机编号 1~4: 反馈帧 0x201~0x204, 电流走 0x200 低 4 路 */
+#define DJ_TEST_STEP_DEG       60.0f              /* 每次旋转角度 (60°) */
+#define DJ_TEST_STEP_MS        1000U              /* 单步耗时 1s (1000ms) */
+#define DJ_TEST_STEPS_PER_REV  6U                 /* 单向步数: 6 步 x 60° = 360° (对应储物盘 6 格) */
+#define DJ_TEST_SPEED_LIMIT    1200.0f            /* 角度环最高限速 (电机侧 r/min, 经 19.2 减速后输出轴约 62.5 rpm, 动作平稳无冲击) */
+#define DJ_TEST_ROUND_TRIP     1                  /* 1=正转 360° 后反转回 0° (往复防绞线); 0=单向连续步进 */
+#define DJ_TEST_FIREWATER_PLOT 1                  /* 1=适配 VOFA+ FireWater 数据引擎输出 5 通道曲线波形; 0=纯文本日志模式 */
+
 typedef enum {
-    DJ_ST_WAIT_FB = 0,  /* 等首帧反馈: 先验通信, 不动 */
-    DJ_ST_FWD,          /* 速度模式正转 */
-    DJ_ST_STOP1,        /* 停止 */
-    DJ_ST_REV,          /* 速度模式反转 */
-    DJ_ST_STOP2,        /* 停止 */
-    DJ_ST_POS_F,        /* 角度 +360° */
-    DJ_ST_POS_R,        /* 角度回 0° */
-    DJ_ST_DONE          /* 一轮结束, 1s 后循环 */
+    DJ_ST_WAIT_FB = 0,  /* 等首帧反馈: 验证通信并确立 0° 起点 */
+    DJ_ST_STEP_FWD,     /* 正向步进: 每 1s 转 +60° (6 步成圈 360°) */
+    DJ_ST_HOLD_TOP,     /* 360° 顶端保持 1s */
+    DJ_ST_STEP_REV,     /* 反向步进: 每 1s 转 -60° (6 步回 0°) */
+    DJ_ST_HOLD_ZERO,    /* 0° 原点保持 1s, 汇总轮次并循环 */
 } DjiTestState_t;
+
 static DjiTestState_t s_dji_state = DJ_ST_WAIT_FB;
 static uint32_t s_dji_tick = 0;
+static uint32_t s_dji_track_tick = 0;
+static uint8_t  s_dji_step = 0;
+static float    s_dji_target_angle = 0.0f;
+static uint32_t s_dji_rounds = 0;
+static uint32_t s_dj_run_count = 0;
+
+/* newlib-nano 无 float printf, 定点转 0.1 度输出 */
+static inline long DJ_ToDeci(float deg)
+{
+    return (long)((deg >= 0.0f) ? (deg * 10.0f + 0.5f) : (deg * 10.0f - 0.5f));
+}
+
+static inline long DJ_Abs(long v)
+{
+    return (v < 0L) ? -v : v;
+}
+
+/* CAN ESR 错误寄存器解码(方便串口定位未通电/断线/无终端电阻) */
+static inline const char *DJ_DecodeCanEsr(uint32_t esr)
+{
+    if ((esr & (1U << 2)) != 0U) return "BOFF(Bus-Off! Check 120R & line)";
+    if ((esr & (1U << 1)) != 0U) return "EPVF(Error Passive)";
+    if ((esr & (1U << 0)) != 0U) return "EWGF(Error Warning)";
+    uint8_t lec = (uint8_t)((esr >> 4) & 0x07U);
+    switch (lec)
+    {
+        case 0: return "OK";
+        case 1: return "Stuff Err";
+        case 2: return "Form Err";
+        case 3: return "ACK Err(No ACK! Check 24V power & CAN wire)";
+        case 4: return "Bit Recessive Err";
+        case 5: return "Bit Dominant Err";
+        case 6: return "CRC Err";
+        default: return "Other Err";
+    }
+}
+#endif
+
+#if dji_vofa_debug==1
+/* ---- 第6.1层 dji_vofa_debug: DJI 3508 VOFA+ PID 在线调参(两分支) ----
+   通过 USART1(115200) 对接 VOFA+, 波形一律走 JustFloat 二进制帧
+   (6 个小端浮点 + 帧尾 00 00 80 7F), VOFA+ 数据引擎必须选 JustFloat。
+
+   dji_vofa_mode == 1: SPEED 模式, 只调速度环 PID_Speed
+     绑定: P1/I1/D1 -> PID_Speed.Kp/Ki/Kd; Spe -> setSpeed(r/min);
+           MAX -> PID_Speed.MaxOut(限流 mA); GO!/STP! -> 运行/停机
+     波形: 目标转速 / 实际转速 / 电流指令 / 电流反馈 / 母线电压 / 电机温度
+     注意: 速度环直接满额输出电流, 电机是自由转动,
+           务必先 MAX=1000! 再小 Spe 试探, 调参前卸掉负载。
+
+   dji_vofa_mode == 2: ANGLE 模式, 只调角度环 PID_Angle.pid
+     绑定: P2/I2/D2 -> PID_Angle.pid.Kp/Ki/Kd; Ang -> setAngle(deg);
+           MAX -> PID_Angle.max_out(限速 r/min, 即角度环输出上限); GO!/STP!
+     波形: 目标角度 / 实际角度 / 角度环输出(限速) / 实际转速 / 电流指令 / 角误差
+     注意: 角度环内层仍走默认 PID_SpeedOfAngle(未经调参), 高速阶跃可能顶电流;
+           建议先 MAX=2000! 再逐步加大角度步长。
+
+   两种模式每次只绑定一个环: 另一侧的命令只更新 vofa.para 暂存, 不会推到电机,
+   避免调外环时误改内环增益。停机统一走 GO!/STP!: 目标清零 + 切 SPEED_MODE,
+   电流归零, 电机安全停转(见 Debug_VofaRelease)。
+*/
+#define DJ_VF_TEST_MOTOR       (&DJ_Motor3508[0]) /* 被测电机实例(默认1号电机) */
+#define DJ_VF_TEST_ID          1                  /* 电机编号 1~4 */
+#define DJ_VF_WAVE_PERIOD_MS   20U                /* 波形帧周期(ms), 50Hz */
+#define DJ_VF_STEP_PERIOD_MS   3000U              /* 自动阶跃翻转周期(ms) */
+#define DJ_VF_SPEED_MODE      dji_vofa_speed      /* 1=SPEED 只调速度环 / 0=ANGLE 只调角度环 */
+
+/* SPEED 模式的初值与上限: 速度环直接出电流, 默认值保守 */
+#define DJ_VF_SPEED_TGT       300.0f             /* Spe 默认目标(r/min) */
+#define DJ_VF_SPEED_MAXOUT    1000.0f            /* MAX 默认限流(mA), 先小后大 */
+/* ANGLE 模式的初值与上限 */
+#define DJ_VF_ANGLE_DEFAULT   0.0f               /* Ang 默认目标(deg) */
+#define DJ_VF_ANGLE_MAXOUT    5000.0f            /* MAX 默认限速(r/min) */
+
+/* 自动阶跃(可选, 1=开): 周期发默认阶跃幅值, 不用手点 Ang */
+#define DJ_VF_AUTO_STEP       0                  /* ANGLE 模式: 0<->DJ_VF_STEP_DEG 交替 */
+#define DJ_VF_AUTO_STEP_SPEED 0                  /* SPEED 模式: 0<->DJ_VF_SPEED_TGT 交替 */
+#define DJ_VF_STEP_DEG        360.0f             /* 自动阶跃角度幅值(deg) */
+
+typedef enum {
+    DJ_VF_WAIT_FB = 0, /* 等待首帧反馈建立(验证 CAN 通信) */
+    DJ_VF_STOP,        /* 收到 STP!: 已停机, 目标清零, 等 GO! 恢复 */
+    DJ_VF_RUNNING      /* 闭环就绪, 调参运行中 */
+} DjiVofaState_t;
+
+static DjiVofaState_t s_djvf_state = DJ_VF_WAIT_FB;
+static uint32_t s_djvf_tick = 0;
+static uint32_t s_djvf_wave_tick = 0;
+static uint32_t s_djvf_step_tick = 0;
+static uint8_t  s_djvf_step_flag = 0;
+static uint8_t  s_djvf_report_done = 0U;
+
+/* newlib-nano 未链 _printf_float, %f 打印为空串 —— 所有调参日志走定点整数.
+   把浮点放大 100 倍取整(xx.xx), 负数四舍五入而不是直接截断 */
+static inline long DJVF_F2x100(float v)
+{
+    return (long)((v >= 0.0f) ? (v * 100.0f + 0.5f) : (v * 100.0f - 0.5f));
+}
+
+/* 停机动作: 目标清零 + 切 SPEED_MODE + 目标转速 0 -> 电流闭环回 0
+   必须切 SPEED_MODE, 否则 ANGLE_MODE 下 setAngle 停在旧目标会继续顶电流 */
+static void Debug_VofaRelease(void)
+{
+    DJ_VF_TEST_MOTOR->setSpeed = 0.0f;
+    DJ_VF_TEST_MOTOR->setAngle = 0.0f;
+    DJ_VF_TEST_MOTOR->mode     = SPEED_MODE;
+}
+
+/* 启动动作: 按模式重新下发目标, 并把停机期间积累的积分清掉 */
+static void Debug_VofaResume(void)
+{
+#if DJ_VF_SPEED_MODE==0
+    DJ_SetAngle(DJ_VF_TEST_MOTOR, vofa.para.angle_target, DJ_VF_TEST_MOTOR->PID_Angle.max_out);
+#else
+    DJ_SetSpeed(DJ_VF_TEST_MOTOR, vofa.para.speed_target);
+#endif
+    /* 停机期间误差持续存在, 积分项会一直涨, 恢复瞬间猛踢 */
+    PID_Reset_Integral(&DJ_VF_TEST_MOTOR->PID_Angle.pid);
+    PID_Reset_Integral(&DJ_VF_TEST_MOTOR->PID_SpeedOfAngle);
+    PID_Reset_Integral(&DJ_VF_TEST_MOTOR->PID_Speed);
+}
 #endif
 
 #if servo_debug==1
@@ -300,8 +435,63 @@ static uint32_t s_tt_steps; /* 一轮内核对步数 */
 static uint32_t s_tt_err;   /* 一轮内不一致步数 */
 #endif
 
+#if full_motion_debug==1
+/* ---- 第14层 full_motion_debug: 全程运动检测状态机 -------------------------
+   流程:
+     1. FMT_INIT: 等待 3508 反馈建立 + 建立槽位 0 原点 + 重发步进绝对参数 +
+        重设 XY (0,0) + 机构安全归位 (Z升/爪开/托盘回0)
+     2. FMT_TRAY_ROTATE: 托盘转动 (0° -> 90°)
+     3. FMT_XY_TO_MAX: XY 从 (0, 0) 移动到最大位置 (MS_XY_X_MAX, MS_XY_Y_MAX)
+     4. FMT_Z_DOWN_1: Z 轴下降到最大 (GRIP_Z_DOWN_DEG)
+     5. FMT_JAW_OPEN_1: 打开夹爪 (Grip_Open)
+     6. FMT_JAW_CLOSE_1: 夹爪闭合 (Grip_Close 100%)
+     7. FMT_Z_UP_1: Z 轴上升 (Grip_ZUp)
+     8. FMT_XY_TO_ORIGIN: XY 回到原点 (0, 0)
+     9. FMT_STORAGE_ROTATE: 储物盒转动 (切下一个槽位 0~5)
+     10. FMT_Z_DOWN_2: Z 轴下降到最大 (GRIP_Z_DOWN_DEG)
+     11. FMT_JAW_OPEN_2: 打开夹爪 (Grip_Open)
+     12. FMT_JAW_CLOSE_2: 夹爪闭合 (Grip_Close 100%)
+     13. FMT_Z_UP_2: Z 轴上升 (Grip_ZUp)
+     14. FMT_REPORT: 轮末汇总 + 托盘复位 (回到 0°), 延时后进入下一轮
+     15. FMT_FAULT: 故障状态: 停止运动, 延时后重试
+*/
+typedef enum {
+    FMT_INIT = 0,
+    FMT_TRAY_ROTATE,
+    FMT_XY_TO_MAX,
+    FMT_Z_DOWN_1,
+    FMT_JAW_OPEN_1,
+    FMT_JAW_CLOSE_1,
+    FMT_Z_UP_1,
+    FMT_XY_TO_ORIGIN,
+    FMT_STORAGE_ROTATE,
+    FMT_Z_DOWN_2,
+    FMT_JAW_OPEN_2,
+    FMT_JAW_CLOSE_2,
+    FMT_Z_UP_2,
+    FMT_REPORT,
+    FMT_FAULT
+} FullMotionTestState_t;
+
+#define FMT_XY_FEED_MM_S      80.0f   /* XY 运动速度 mm/s */
+#define FMT_SETTLE_MS         200U    /* 舵机到位后停稳延时 ms */
+#define FMT_XY_SETTLE_MS      300U    /* XY 到位后停稳延时 ms */
+#define FMT_TIMEOUT_MS        12000U  /* 单步超时时间 ms */
+#define FMT_ROUND_GAP_MS      2500U   /* 轮次间隔 ms */
+#define FMT_FAULT_RETRY_MS    5000U   /* 故障恢复间隔 ms */
+
+static FullMotionTestState_t s_fmt_state = FMT_INIT;
+static uint32_t s_fmt_tick;
+static uint8_t  s_fmt_sent;
+static uint8_t  s_fmt_ref_set = 0U;   /* 储物盒基准是否已建立(仅首轮建立) */
+static uint8_t  s_fmt_slot    = 0U;   /* 储物盒当前目标槽位 */
+static uint32_t s_fmt_round   = 0U;   /* 完成轮次计数 */
+static uint32_t s_fmt_pass    = 0U;   /* 通过步骤统计 */
+static uint32_t s_fmt_fail    = 0U;   /* 失败步骤统计 */
+#endif
+
 /* Private function prototypes -----------------------------------------------*/
-#if can_debug==1 || stepmotor_debug==1
+#if can_debug==1 || stepmotor_debug==1 || dji_motor_debug==1
 static void Debug_CanRxCallback(CAN_BusObject *bus, CAN_RxHeaderTypeDef *header, uint8_t *data);
 #endif
 #if uart_debug==1
@@ -338,6 +528,17 @@ static long   MT_Abs(long v);
 static void   MotionTest_Check(const char *tag);
 static void   MotionTest_Fail(const char *why);
 #endif
+#if full_motion_debug==1
+static long FMT_ToCenti(float v)
+{
+  return (long)((v >= 0.0f) ? (v * 100.0f + 0.5f) : (v * 100.0f - 0.5f));
+}
+
+static long FMT_Abs(long v)
+{
+  return (v < 0L) ? -v : v;
+}
+#endif
 #if host_debug==1 && HT_AUTO_TEST==1
 static void HostTest_Send(uint8_t flags, int32_t x_um, int32_t y_um,
                           uint8_t grip_cmd, const char *tag);
@@ -370,7 +571,7 @@ static void HostComm_PrintDiag(void)
 
 /* Exported functions ---------------------------------------------------------*/
 
-#if can_debug==1 || stepmotor_debug==1
+#if can_debug==1 || stepmotor_debug==1 || dji_motor_debug==1
 /**
   * @brief  CAN 兜底接收回调(中断上下文): 只缓存最新一帧, 不做任何打印
   */
@@ -879,7 +1080,7 @@ static void Debug_MsgCenter_Init(void)
 
 void debug_init(void)
 {
-    /* ---- 公共底层: 所有层都依赖, 无条件接入 ---- */
+    /* ---- 公共底层: 所有层都依赖 (基础外设已在 main.c/RTOS 启动前初始化) ---- */
 #if can_loopback==1
     /* CAN 环回自检: 片上自发自收, 信号不出芯片 —— 与收发器/接线/电机无关。
        通过 = 固件与 CAN 外设完好, 问题在板子外面; 失败 = 才查固件/CAN 外设 */
@@ -889,15 +1090,10 @@ void debug_init(void)
         Error_Handler();
     }
 #endif
-    Driver_CAN1_Init();                       /* CAN1: 登记 -> 全收滤波 -> 启动 -> 开中断 */
-    Driver_UART1_Init();                      /* USART1: DMA 空闲接收 */
-    Task_IT_Init();                           /* TIM7 1ms 节拍 + 各周期任务统一注册(task_it.c) */
 
 #if motion_debug==1
-    /* CoreXY 运动系统(仿 Voron/Klipper): 注册 A/B 电机 -> QPos 参数 ->
-       清零建原点 -> 订阅 StepMotor_Run(3ms) 与 MotionSys_XY_Tick(1ms)。
-       必须在 Task_IT_Init 之后(依赖 TIM7 节拍已启动); 之后即可在任意
-       位置调 MotionSys_XY_MoveTo(x, y, feed_mm_s) 驱动 XY 运动 */
+    /* CoreXY 运动系统(仿 Voron/Klipper): 注册 A/B 电机 -> QPos 参数 -> 清零建原点。
+       运动插补(1ms MotionSys_XY_Tick)与步进轮询(3ms StepMotor_Run)由 FreeRTOS MotorCtrlTask 统一调度 */
     MotionSys_XY_Init();
     UART_Port_Printf(&uart1_port, "[motion] corexy init ok, test loop: 8 legs + square\r\n");
 #endif
@@ -922,7 +1118,7 @@ void debug_init(void)
 #endif
 #endif
 
-#if can_debug==1 || stepmotor_debug==1
+#if can_debug==1 || stepmotor_debug==1 || dji_motor_debug==1
     can1_bus.on_rx = Debug_CanRxCallback;     /* 挂兜底回调, 收任意帧都缓存 */
 #endif
 
@@ -942,29 +1138,92 @@ void debug_init(void)
 #if vofa_debug==1
     Vofa_Init(&vofa, &uart1_port);            /* 接管 USART1 接收(与 uart_debug 互斥) */
     PID_Init(&s_vofa_pid, 1.0f, 0.0f, 0.0f, 1000.0f, 0.0f, 0.001f);
-    Vofa_BindSpeedPid(&vofa, &s_vofa_pid, &s_vofa_speed_target);
+    Vofa_BindSpeedPid(&vofa, &s_vofa_pid, &s_vofa_speed_target, &s_vofa_pid.MaxOut);
     UART_Port_Printf(&uart1_port, "[vofa] init ok, try 'Spe=10!'\r\n");
 #endif
 
 #if stepmotor_debug==1
     StepMotor_Init(ZDT_TEST_MOTOR, ZDT_TEST_ADDR, SM_TYPE_18DEG, ZDT_MICROSTEP);
-    StepMotor_Enable(ZDT_TEST_MOTOR, true);       /* 使能, 等待电机上电就绪 */
-    /* STEP_CTRL_PERIOD(3ms) 中断节拍刷新位置反馈: 在中断里跑,
-       主循环的阻塞打印不再打断它; 必须在 Task_IT_Init 之后订阅 */
-    TIM_Timer_Subscribe(&tim7_timer, StepMotor_Run, 3);
+    StepMotor_Enable(ZDT_TEST_MOTOR, true);       /* 使能, 等待电机上电就绪 (StepMotor_Run 统一由 MotorCtrlTask 3ms 调度) */
     s_step_state = ST_IDLE;
     s_step_tick  = HAL_GetTick();
     UART_Port_Printf(&uart1_port, "[step] motor %d enable cmd sent\r\n", ZDT_TEST_ADDR);
 #endif
 
 #if dji_motor_debug==1
-    /* 电机编号 1 -> 反馈帧 0x201 订阅 + 电流从 0x200 低4路第1槽发出
-       (DJ_MotorRun 已由 task_it.c 挂到 TIM7 节拍, 这里只注册电机) */
+    /* 电机编号 1 -> 反馈帧 0x201 订阅 + 电流从 0x200 低 4 路第 1 槽发出 (DJ_MotorRun 统一由 MotorCtrlTask 3ms 调度) */
     DJ_Init(DJ_TEST_MOTOR, DJ_TEST_ID, M3508, PID_METHOD);
-    s_dji_state = DJ_ST_WAIT_FB;
-    s_dji_tick  = HAL_GetTick();
-    UART_Port_Printf(&uart1_port, "[dji] init ok, wait feedback id=0x%03X ...\r\n",
-                     0x200U + DJ_TEST_ID);
+    s_dji_state        = DJ_ST_WAIT_FB;
+    s_dji_tick         = HAL_GetTick();
+    s_dji_track_tick   = s_dji_tick;
+    s_dji_step         = 0U;
+    s_dji_target_angle = 0.0f;
+    s_dji_rounds       = 0U;
+    s_dj_run_count     = 0U;
+    UART_Port_Printf(&uart1_port,
+                     "\r\n======================================================\r\n"
+                     "[dji] DJI 3508 1s/60deg Test Started (Bare-Metal DEBUG Mode)\r\n"
+                     "[dji] Config: ID=%u | RxID=0x%03X TxID=0x%03X | Step=60deg/1000ms\r\n"
+                     "[dji] CAN1 Status: FreeMailbox=%lu, ESR=0x%08lX (%s)\r\n"
+                     "======================================================\r\n",
+                     DJ_TEST_ID, 0x200U + DJ_TEST_ID, 0x200U,
+                     (unsigned long)HAL_CAN_GetTxMailboxesFreeLevel(can1_bus.hcan),
+                     (unsigned long)can1_bus.hcan->Instance->ESR,
+                     DJ_DecodeCanEsr(can1_bus.hcan->Instance->ESR));
+#endif
+
+#if dji_vofa_debug==1
+    /* 1. 初始化 VOFA+: 接管 USART1 进行波形输出与参数解析 (波特率 115200) */
+    Vofa_Init(&vofa, &uart1_port);
+
+    /* 2. 注册并初始化 DJI 3508 电机 (1号电机, PID_METHOD 串级控制;
+          DJ_MotorRun 统一由 FreeRTOS MotorCtrlTask 3ms 调度) */
+    DJ_Init(DJ_VF_TEST_MOTOR, DJ_VF_TEST_ID, M3508, PID_METHOD);
+
+    /* 3. 绑定 VOFA 调参参数 —— 关键: 一次只绑定一个环(绑定函数内部会解绑另一侧),
+          所以速度分支的 P2/I2/D2、角度分支的 P1/I1/D1 都只会写进 vofa.para 暂存,
+          不会误改电机上正在跑的另一个环。 */
+#if DJ_VF_SPEED_MODE==0
+    /* ANGLE 模式(只调位置环): MAX -> PID_Angle.max_out(角度环输出限速 r/min) */
+    DJ_VF_TEST_MOTOR->PID_Angle.max_out = DJ_VF_ANGLE_MAXOUT;
+    vofa.para.limit = DJ_VF_ANGLE_MAXOUT;
+    vofa.para.angle_target = DJ_VF_ANGLE_DEFAULT;
+    Vofa_BindPositionPid(&vofa, &DJ_VF_TEST_MOTOR->PID_Angle.pid,
+                         &DJ_VF_TEST_MOTOR->setAngle,
+                         &DJ_VF_TEST_MOTOR->PID_Angle.max_out);
+    UART_Port_Printf(&uart1_port,
+                     "[dji_vofa] ANGLE mode(id=%u): P2/I2/D2 + Ang=deg + MAX=r/min, GO!/STP!\r\n"
+                     "[dji_vofa] VOFA+ data engine MUST be JustFloat(6ch) @115200\r\n",
+                     DJ_VF_TEST_ID);
+#else
+    /* SPEED 模式(只调速度环): MAX -> PID_Speed.MaxOut(输出限流 mA) */
+    DJ_VF_TEST_MOTOR->PID_Speed.MaxOut = DJ_VF_SPEED_MAXOUT;
+    vofa.para.limit = DJ_VF_SPEED_MAXOUT;
+    vofa.para.speed_target = DJ_VF_SPEED_TGT;
+    Vofa_BindSpeedPid(&vofa, &DJ_VF_TEST_MOTOR->PID_Speed,
+                      &DJ_VF_TEST_MOTOR->setSpeed,
+                      &DJ_VF_TEST_MOTOR->PID_Speed.MaxOut);
+    UART_Port_Printf(&uart1_port,
+                     "[dji_vofa] SPEED mode(id=%u): P1/I1/D1 + Spe=r/min + MAX=mA, GO!/STP!\r\n"
+                     "[dji_vofa] VOFA+ data engine MUST be JustFloat(6ch) @115200\r\n"
+                     "[dji_vofa] CAUTION: speed loop drives current directly, unload before tuning\r\n",
+                     DJ_VF_TEST_ID);
+#endif
+    /* 初始增益已由绑定函数从 PID 对象回填到 vofa.para, 这里不重复覆盖 */
+
+    /* 4. 上电默认停机: 电机在收到 GO! 之前不发电流(调参安全默认) */
+    vofa.para.run_flag = 0.0f;
+    Debug_VofaRelease();
+
+    s_djvf_state = DJ_VF_STOP;
+    s_djvf_tick  = HAL_GetTick();
+    s_djvf_wave_tick = s_djvf_tick;
+    s_djvf_step_tick = s_djvf_tick;
+    s_djvf_step_flag = 0U;
+    s_djvf_report_done = 0U;
+    UART_Port_Printf(&uart1_port,
+                     "[dji_vofa] init ok, wait feedback id=0x%03X ... (idle, send GO! to run)\r\n",
+                     0x200U + DJ_VF_TEST_ID);
 #endif
 
 #if servo_debug==1
@@ -993,8 +1252,8 @@ void debug_init(void)
 
 #if storage_debug==1
     /* 旋转储物盘(3508 直驱): 注册电机 -> Storage_Init(不主动转, 等首帧反馈)。
-       DJ_MotorRun 已由 task_it.c 挂到 TIM7 3ms 节拍, 这里只注册电机;
-       必须在 Driver_CAN1_Init() 之后(debug_init 公共段已调用)。
+       DJ_MotorRun 已由 FreeRTOS MotorCtrlTask 3ms 调度, 这里只注册电机;
+       必须在 Driver_CAN1_Init() 之后(main.c 已调用)。
        注意 Storage_Init 只是"记账上电姿态=槽位 0", 电机保持卸力不动,
        真正的 0° 原点由 dji_3508 在首帧反馈时捕获。
        与 dji_motor_debug 互斥: 同抢 0x200 低4路电流帧第 1 槽 */
@@ -1033,6 +1292,30 @@ void debug_init(void)
 #if msgcenter_debug==1
     Debug_MsgCenter_Init();
 #endif
+
+#if full_motion_debug==1
+    /* 全程运动自检: 闭环步进(CoreXY) + 夹爪双舵机 + 旋转托盘 + 旋转储物盘(3508) */
+    MotionSys_XY_Init();
+    Grip_Init();
+    Grip_Close(100U); /* 初始闭合夹爪, 避免移动过程中碰撞 */
+    Tray_Init();
+    DJ_Init(STORAGE_MOTOR, STORAGE_MOTOR_CAN_ID, M3508, PID_METHOD);
+    Storage_Init(STORAGE_MOTOR);
+
+    s_fmt_state   = FMT_INIT;
+    s_fmt_tick    = HAL_GetTick();
+    s_fmt_sent    = 0U;
+    s_fmt_ref_set = 0U;
+    s_fmt_slot    = 0U;
+    s_fmt_round   = 0U;
+    s_fmt_pass    = 0U;
+    s_fmt_fail    = 0U;
+
+    UART_Port_Printf(&uart1_port,
+                     "[full_motion] init ok: CoreXY(max=%ld.%01ld,%ld.%01ld) + Grip + Tray + Storage | ready\r\n",
+                     (long)MS_XY_X_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_X_MAX) % 100L) / 10L),
+                     (long)MS_XY_Y_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_Y_MAX) % 100L) / 10L));
+#endif
 }
 
 //死循环内运行的
@@ -1040,8 +1323,9 @@ void debug_run(void)
 {
     uint32_t now = HAL_GetTick();
 #if uart_debug==0 && can_debug==0 && usb_debug==0 && vofa_debug==0 \
-    && stepmotor_debug==0 && dji_motor_debug==0 && servo_debug==0 && grip_debug==0 \
-    && storage_debug==0 && tray_debug==0 && motion_debug==0 && host_debug==0 && msgcenter_debug==0
+    && stepmotor_debug==0 && dji_motor_debug==0 && dji_vofa_debug==0 && servo_debug==0 && grip_debug==0 \
+    && storage_debug==0 && tray_debug==0 && motion_debug==0 && host_debug==0 && msgcenter_debug==0 \
+    && full_motion_debug==0
     (void)now; /* 所有层都关闭时消 unused 警告 */
 #endif
 
@@ -1227,95 +1511,299 @@ void debug_run(void)
 #endif
 
 #if dji_motor_debug==1
-    /* DJ_MotorRun 已由 task_it.c 按 DJ_CTRL_PERIOD(3ms) 在中断里跑,
-       这里只负责测试状态机: 等反馈 -> 正转 -> 停 -> 反转 -> 停 -> 角度±360° */
+    /* 周期性执行大疆电机闭环计算与 CAN 发送 (双重保障: TIM7 3ms 中断 + 主循环轮询) */
+    {
+        static uint32_t s_dj_ctrl_tick = 0;
+        if (now - s_dj_ctrl_tick >= 3U)
+        {
+            s_dj_ctrl_tick = now;
+            s_dj_run_count++;
+            DJ_MotorRun();
+        }
+    }
+
     switch (s_dji_state)
     {
         case DJ_ST_WAIT_FB:
-            /* 首帧反馈到达前不动: 验证 CAN 订阅 0x201 是否通 */
+            /* 首帧反馈到达前电机不上力: 验证 CAN1 接收 0x201 是否正常 */
             if (DJ_TEST_MOTOR->rx_once)
             {
-                UART_Port_Printf(&uart1_port, "[dji] [PASS] fb ok, enc=%u spd=%d, start fwd\r\n",
-                                 DJ_TEST_MOTOR->angle, (int)DJ_TEST_MOTOR->speed);
-                DJ_SetSpeed(DJ_TEST_MOTOR, DJ_TEST_SPEED);
-                s_dji_state = DJ_ST_FWD;
+                DJ_ClearAngle(DJ_TEST_MOTOR); /* 将当前物理位置确立为 0.0° 基准原点 */
+                s_dji_step         = 1U;
+                s_dji_target_angle = DJ_TEST_STEP_DEG;
+                DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
+                s_dji_state = DJ_ST_STEP_FWD;
                 s_dji_tick  = now;
+                s_dji_track_tick = now;
+
+                long tgt_d = DJ_ToDeci(s_dji_target_angle);
+                UART_Port_Printf(&uart1_port,
+                                 "\r\n[dji][PASS] CAN feedback 0x%03X received! (enc=%u spd=%d rpm cur=%d mA)\r\n"
+                                 "[dji][INFO] Origin established (0.0 deg). Starting 1s/60deg test (6 steps x 60deg = 360deg)\r\n"
+                                 "[dji][STEP] >>> FWD Step 1/%u: target=%ld.%ld deg\r\n",
+                                 0x200U + DJ_TEST_ID,
+                                 (unsigned)DJ_TEST_MOTOR->angle, (int)DJ_TEST_MOTOR->speed, (int)DJ_TEST_MOTOR->current,
+                                 (unsigned)DJ_TEST_STEPS_PER_REV,
+                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L));
             }
-            else if (now - s_dji_tick >= 3000U)
+            else if (now - s_dji_tick >= 1000U)
             {
                 s_dji_tick = now;
-                /* 超时: 查电机供电/CAN 线序/120R 终端, 或编号是否真是 1 */
+                uint32_t esr = can1_bus.hcan->Instance->ESR;
+                /* 每 1s 汇报一次通信状态, 方便排查未接线/未通电/ID不匹配 */
                 UART_Port_Printf(&uart1_port,
-                                 "[dji] [FAIL] no fb in 3s (rx=%lu buserr=%lu esr=0x%08lX)\r\n",
+                                 "[dji][WAIT_FB] Target 0x%03X | CAN rx=%lu tx=%lu err=%lu free=%lu | ESR=0x%08lX (%s) | last_rx=0x%03X\r\n",
+                                 0x200U + DJ_TEST_ID,
                                  (unsigned long)can1_bus.stats.rx_count,
+                                 (unsigned long)can1_bus.stats.tx_count,
                                  (unsigned long)can1_bus.stats.bus_error,
-                                 (unsigned long)can1_bus.hcan->Instance->ESR);
+                                 (unsigned long)HAL_CAN_GetTxMailboxesFreeLevel(can1_bus.hcan),
+                                 (unsigned long)esr,
+                                 DJ_DecodeCanEsr(esr),
+                                 s_can_rx.id);
+
+                if (s_can_rx.id >= 0x201 && s_can_rx.id <= 0x208 && s_can_rx.id != (0x200U + DJ_TEST_ID))
+                {
+                    UART_Port_Printf(&uart1_port,
+                                     "[dji][WARN] Motor ID %u (0x%03X) detected on CAN bus! But test is listening for ID %u (0x%03X). Check DIP switch!\r\n",
+                                     (unsigned)(s_can_rx.id - 0x200U), s_can_rx.id,
+                                     DJ_TEST_ID, 0x200U + DJ_TEST_ID);
+                }
             }
             break;
 
-        case DJ_ST_FWD:
-            if (now - s_dji_tick >= 2000U)
+        case DJ_ST_STEP_FWD:
+#if (DJ_TEST_FIREWATER_PLOT == 1)
+            /* 50ms 周期向 VOFA+ FireWater 引擎输出 5 通道曲线数据: 目标角度,实际角度,实时速度,控制电流,步数 */
+            if (now - s_dji_track_tick >= 50U)
             {
-                DJ_SetSpeed(DJ_TEST_MOTOR, 0.0f);
-                s_dji_state = DJ_ST_STOP1;
-                s_dji_tick  = now;
-                UART_Port_Printf(&uart1_port, "[dji] stop, then rev\r\n");
+                s_dji_track_tick = now;
+                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
+                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (int)DJ_TEST_MOTOR->speed,
+                                 (int)DJ_TEST_MOTOR->setCurrent,
+                                 (unsigned)s_dji_step);
+            }
+#else
+            /* 纯文本模式: 每 200ms 实时输出闭环状态追踪(方便观察电流和编码器跳动) */
+            if (now - s_dji_track_tick >= 200U)
+            {
+                s_dji_track_tick = now;
+                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                long trk_err = DJ_ToDeci(DJ_TEST_MOTOR->total_angle - s_dji_target_angle);
+                UART_Port_Printf(&uart1_port,
+                                 "[dji][RUN] FWD %u/%u | tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld) | cur_cmd=%d mA spd=%d enc=%u | norx=%u run_cnt=%lu\r\n",
+                                 (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
+                                 trk_tgt / 10L, DJ_Abs(trk_tgt % 10L),
+                                 trk_act / 10L, DJ_Abs(trk_act % 10L),
+                                 (trk_err < 0L) ? "-" : "+", DJ_Abs(trk_err / 10L), DJ_Abs(trk_err % 10L),
+                                 (int)DJ_TEST_MOTOR->setCurrent, (int)DJ_TEST_MOTOR->speed,
+                                 (unsigned)DJ_TEST_MOTOR->angle,
+                                 (unsigned)DJ_TEST_MOTOR->no_rx_count, (unsigned long)s_dj_run_count);
+            }
+#endif
+
+            /* 正向步进: 每 1s 转 60 度 */
+            if (now - s_dji_tick >= DJ_TEST_STEP_MS)
+            {
+                float act_angle = DJ_TEST_MOTOR->total_angle;
+                float err       = act_angle - s_dji_target_angle;
+                long tgt_d      = DJ_ToDeci(s_dji_target_angle);
+                long act_d      = DJ_ToDeci(act_angle);
+                long err_d      = DJ_ToDeci(err);
+
+                UART_Port_Printf(&uart1_port,
+                                 "[dji][STEP] <<< FWD Step %u/%u done: tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld deg) spd=%d rpm cur=%d mA\r\n",
+                                 (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
+                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L),
+                                 act_d / 10L, DJ_Abs(act_d % 10L),
+                                 (err_d < 0L) ? "-" : "+", DJ_Abs(err_d / 10L), DJ_Abs(err_d % 10L),
+                                 (int)DJ_TEST_MOTOR->speed, (int)DJ_TEST_MOTOR->current);
+
+                s_dji_step++;
+                if (s_dji_step <= DJ_TEST_STEPS_PER_REV)
+                {
+                    s_dji_target_angle = (float)s_dji_step * DJ_TEST_STEP_DEG;
+                    DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
+                    s_dji_tick = now;
+
+                    long nxt_d = DJ_ToDeci(s_dji_target_angle);
+                    UART_Port_Printf(&uart1_port,
+                                     "[dji][STEP] >>> FWD Step %u/%u: target=%ld.%ld deg\r\n",
+                                     (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
+                                     nxt_d / 10L, DJ_Abs(nxt_d % 10L));
+                }
+                else
+                {
+                    /* 6 步完成, 已达到 360° */
+#if (DJ_TEST_ROUND_TRIP == 1)
+                    s_dji_state = DJ_ST_HOLD_TOP;
+                    s_dji_tick  = now;
+                    UART_Port_Printf(&uart1_port,
+                                     "[dji][INFO] Full circle (360 deg) reached! Hold 1s, then reverse step back to 0 deg...\r\n");
+#else
+                    /* 连续同向步进 */
+                    s_dji_step = 1U;
+                    s_dji_target_angle += DJ_TEST_STEP_DEG;
+                    DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
+                    s_dji_tick = now;
+                    long nxt_d = DJ_ToDeci(s_dji_target_angle);
+                    UART_Port_Printf(&uart1_port,
+                                     "[dji][STEP] >>> Continue Step: target=%ld.%ld deg\r\n",
+                                     nxt_d / 10L, DJ_Abs(nxt_d % 10L));
+#endif
+                }
             }
             break;
 
-        case DJ_ST_STOP1:
-            if (now - s_dji_tick >= 500U)
+        case DJ_ST_HOLD_TOP:
+#if (DJ_TEST_FIREWATER_PLOT == 1)
+            /* 50ms 周期向 VOFA+ FireWater 引擎输出保持状态曲线 */
+            if (now - s_dji_track_tick >= 50U)
             {
-                DJ_SetSpeed(DJ_TEST_MOTOR, -DJ_TEST_SPEED);
-                s_dji_state = DJ_ST_REV;
+                s_dji_track_tick = now;
+                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
+                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (int)DJ_TEST_MOTOR->speed,
+                                 (int)DJ_TEST_MOTOR->setCurrent,
+                                 (unsigned)s_dji_step);
+            }
+#endif
+            /* 在 360° 顶端保持 1s 检查稳定性 */
+            if (now - s_dji_tick >= DJ_TEST_STEP_MS)
+            {
+                s_dji_step         = DJ_TEST_STEPS_PER_REV - 1U; /* 倒序从 5 步(300°)开始 */
+                s_dji_target_angle = (float)s_dji_step * DJ_TEST_STEP_DEG;
+                DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
+                s_dji_state = DJ_ST_STEP_REV;
                 s_dji_tick  = now;
+                s_dji_track_tick = now;
+
+                long tgt_d = DJ_ToDeci(s_dji_target_angle);
+                UART_Port_Printf(&uart1_port,
+                                 "[dji][STEP] >>> REV Step %u/%u: target=%ld.%ld deg\r\n",
+                                 (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
+                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L));
             }
             break;
 
-        case DJ_ST_REV:
-            if (now - s_dji_tick >= 2000U)
+        case DJ_ST_STEP_REV:
+#if (DJ_TEST_FIREWATER_PLOT == 1)
+            /* 50ms 周期向 VOFA+ FireWater 引擎输出 5 通道曲线数据 */
+            if (now - s_dji_track_tick >= 50U)
             {
-                DJ_SetSpeed(DJ_TEST_MOTOR, 0.0f);
-                s_dji_state = DJ_ST_STOP2;
-                s_dji_tick  = now;
-                UART_Port_Printf(&uart1_port, "[dji] stop, then angle +360\r\n");
+                s_dji_track_tick = now;
+                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
+                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (int)DJ_TEST_MOTOR->speed,
+                                 (int)DJ_TEST_MOTOR->setCurrent,
+                                 (unsigned)s_dji_step);
+            }
+#else
+            /* 每 200ms 实时输出闭环状态追踪 */
+            if (now - s_dji_track_tick >= 200U)
+            {
+                s_dji_track_tick = now;
+                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                long trk_err = DJ_ToDeci(DJ_TEST_MOTOR->total_angle - s_dji_target_angle);
+                UART_Port_Printf(&uart1_port,
+                                 "[dji][RUN] REV %u/%u | tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld) | cur_cmd=%d mA spd=%d enc=%u | norx=%u run_cnt=%lu\r\n",
+                                 (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
+                                 trk_tgt / 10L, DJ_Abs(trk_tgt % 10L),
+                                 trk_act / 10L, DJ_Abs(trk_act % 10L),
+                                 (trk_err < 0L) ? "-" : "+", DJ_Abs(trk_err / 10L), DJ_Abs(trk_err % 10L),
+                                 (int)DJ_TEST_MOTOR->setCurrent, (int)DJ_TEST_MOTOR->speed,
+                                 (unsigned)DJ_TEST_MOTOR->angle,
+                                 (unsigned)DJ_TEST_MOTOR->no_rx_count, (unsigned long)s_dj_run_count);
+            }
+#endif
+
+            /* 反向步进回 0°: 每 1s 转 -60° */
+            if (now - s_dji_tick >= DJ_TEST_STEP_MS)
+            {
+                float act_angle = DJ_TEST_MOTOR->total_angle;
+                float err       = act_angle - s_dji_target_angle;
+                long tgt_d      = DJ_ToDeci(s_dji_target_angle);
+                long act_d      = DJ_ToDeci(act_angle);
+                long err_d      = DJ_ToDeci(err);
+
+                UART_Port_Printf(&uart1_port,
+                                 "[dji][STEP] <<< REV Step %u/%u done: tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld deg) spd=%d rpm cur=%d mA\r\n",
+                                 (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
+                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L),
+                                 act_d / 10L, DJ_Abs(act_d % 10L),
+                                 (err_d < 0L) ? "-" : "+", DJ_Abs(err_d / 10L), DJ_Abs(err_d % 10L),
+                                 (int)DJ_TEST_MOTOR->speed, (int)DJ_TEST_MOTOR->current);
+
+                if (s_dji_step > 0U)
+                {
+                    s_dji_step--;
+                    s_dji_target_angle = (float)s_dji_step * DJ_TEST_STEP_DEG;
+                    DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
+                    s_dji_tick = now;
+
+                    long nxt_d = DJ_ToDeci(s_dji_target_angle);
+                    UART_Port_Printf(&uart1_port,
+                                     "[dji][STEP] >>> REV Step %u/%u: target=%ld.%ld deg\r\n",
+                                     (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
+                                     nxt_d / 10L, DJ_Abs(nxt_d % 10L));
+                }
+                else
+                {
+                    /* 回到 0° 原点 */
+                    s_dji_state = DJ_ST_HOLD_ZERO;
+                    s_dji_tick  = now;
+                    UART_Port_Printf(&uart1_port,
+                                     "[dji][INFO] Origin (0.0 deg) reached! Hold 1s, round %lu finished.\r\n",
+                                     (unsigned long)(++s_dji_rounds));
+                }
             }
             break;
 
-        case DJ_ST_STOP2:
-            if (now - s_dji_tick >= 500U)
+        case DJ_ST_HOLD_ZERO:
+#if (DJ_TEST_FIREWATER_PLOT == 1)
+            /* 50ms 周期向 VOFA+ FireWater 引擎输出回零保持状态曲线 */
+            if (now - s_dji_track_tick >= 50U)
             {
-                DJ_ClearAngle(DJ_TEST_MOTOR);
-                DJ_SetAngleInc(DJ_TEST_MOTOR, 360.0f); /* 相对当前 +360°(输出轴) */
-                s_dji_state = DJ_ST_POS_F;
-                s_dji_tick  = now;
+                s_dji_track_tick = now;
+                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
+                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (int)DJ_TEST_MOTOR->speed,
+                                 (int)DJ_TEST_MOTOR->setCurrent,
+                                 (unsigned)s_dji_step);
             }
-            break;
-
-        case DJ_ST_POS_F:
-            if (now - s_dji_tick >= 4000U)
+#endif
+            /* 在 0° 原点保持 1s, 然后开启下一轮往复循环 */
+            if (now - s_dji_tick >= DJ_TEST_STEP_MS)
             {
-                DJ_SetAngleInc(DJ_TEST_MOTOR, -360.0f); /* 回到起点 */
-                s_dji_state = DJ_ST_POS_R;
+                s_dji_step         = 1U;
+                s_dji_target_angle = DJ_TEST_STEP_DEG;
+                DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
+                s_dji_state = DJ_ST_STEP_FWD;
                 s_dji_tick  = now;
-                UART_Port_Printf(&uart1_port, "[dji] angle -360 back\r\n");
-            }
-            break;
+                s_dji_track_tick = now;
 
-        case DJ_ST_POS_R:
-            if (now - s_dji_tick >= 4000U)
-            {
-                s_dji_state = DJ_ST_DONE;
-                s_dji_tick  = now;
-                UART_Port_Printf(&uart1_port, "[dji] round done, next round in 1s\r\n");
-            }
-            break;
-
-        case DJ_ST_DONE:
-            if (now - s_dji_tick >= 1000U)
-            {
-                s_dji_state = DJ_ST_WAIT_FB;
-                s_dji_tick  = now;
+                long tgt_d = DJ_ToDeci(s_dji_target_angle);
+                UART_Port_Printf(&uart1_port,
+                                 "\r\n[dji][INFO] === Round %lu Start ===\r\n"
+                                 "[dji][STEP] >>> FWD Step 1/%u: target=%ld.%ld deg\r\n",
+                                 (unsigned long)(s_dji_rounds + 1U),
+                                 (unsigned)DJ_TEST_STEPS_PER_REV,
+                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L));
             }
             break;
 
@@ -1323,25 +1811,151 @@ void debug_run(void)
             s_dji_state = DJ_ST_WAIT_FB;
             break;
     }
-    /* 每秒打印一次反馈与统计(newlib-nano 无 float printf, 角度转 long) */
+#endif
+
+#if dji_vofa_debug==1
+    /* ---- 第6.1层 dji_vofa_debug: DJI 3508 VOFA+ PID 在线调参状态机 ----
+       DJ_MotorRun 已经在 FreeRTOS MotorCtrlTask 任务中按 3ms 硬实时周期进行
+       串级 PID 运算(ANGLE_MODE: 角度环 -> 速度内环 -> 电流; SPEED_MODE: 速度环 -> 电流)。
+       debug_run 这里负责:
+         1. 等待首帧 CAN 反馈建立, 打一次就绪横幅;
+         2. 常态停机, 收到 GO! 才按当前模式重新下发目标并进闭环;
+         3. 50Hz (20ms) 周期上报 6 通道浮点波形(JustFloat 二进制帧);
+         4. 可选自动阶跃(若开启 DJ_VF_AUTO_STEP / DJ_VF_AUTO_STEP_SPEED)。
+
+       分支差异(dji_vofa_mode):
+         =1 SPEED: Spe=目标转速, MAX=限流, 波形=转速/电流四件套
+         =2 ANGLE: Ang=目标角度, MAX=限速, 波形=角度/角误差 + 转速/电流
+         =0 整层不编译(debug_init/debug_run 里不生成任何调参代码)
+       注意 newlib-nano 未链 _printf_float, 所有打印走定点整数, 不用 %f。
+    */
+    /* 停机/运行切换: run_flag 由 ISR 里的命令解析写(0/1), 单调阈值防止抖动 */
+    if (s_djvf_state != DJ_VF_WAIT_FB)
     {
-        static uint32_t s_last = 0;
-        if (now - s_last >= 1000U)
+        if ((vofa.para.run_flag >= 0.5f) && s_djvf_state == DJ_VF_STOP)
         {
-            s_last = now;
-            long ang = (long)(DJ_TEST_MOTOR->total_angle +
-                              (DJ_TEST_MOTOR->total_angle >= 0.0f ? 0.5f : -0.5f));
+            Debug_VofaResume();
+            s_djvf_state = DJ_VF_RUNNING;
+            s_djvf_tick = now;
+#if DJ_VF_SPEED_MODE==0
             UART_Port_Printf(&uart1_port,
-                             "[dji] st=%d spd=%d tgt=%ld ang=%ld norx=%u | can tx=%lu rx=%lu free=%lu\r\n",
-                             (int)s_dji_state,
-                             (int)DJ_TEST_MOTOR->speed,
-                             (long)DJ_TEST_MOTOR->setSpeed,
-                             ang,
-                             (unsigned)DJ_TEST_MOTOR->no_rx_count,
-                             (unsigned long)can1_bus.stats.tx_count,
-                             (unsigned long)can1_bus.stats.rx_count,
-                             (unsigned long)HAL_CAN_GetTxMailboxesFreeLevel(can1_bus.hcan));
+                             "[dji_vofa] RUN (angle): tgt=%ld.%02ld deg | P2=%ld.%02ld I2=%ld.%02ld D2=%ld.%02ld | MAX=%ld rpm\r\n",
+                             (long)vofa.para.angle_target, DJVF_F2x100(vofa.para.angle_target) % 100L,
+                             (long)vofa.para.position_kp, DJVF_F2x100(vofa.para.position_kp) % 100L,
+                             (long)vofa.para.position_ki, DJVF_F2x100(vofa.para.position_ki) % 100L,
+                             (long)vofa.para.position_kd, DJVF_F2x100(vofa.para.position_kd) % 100L,
+                             (long)vofa.para.limit);
+#else
+            UART_Port_Printf(&uart1_port,
+                             "[dji_vofa] RUN (speed): tgt=%ld r/min | P1=%ld.%02ld I1=%ld.%02ld D1=%ld.%02ld | MAX=%ld mA\r\n",
+                             (long)vofa.para.speed_target,
+                             (long)vofa.para.speed_kp, DJVF_F2x100(vofa.para.speed_kp) % 100L,
+                             (long)vofa.para.speed_ki, DJVF_F2x100(vofa.para.speed_ki) % 100L,
+                             (long)vofa.para.speed_kd, DJVF_F2x100(vofa.para.speed_kd) % 100L,
+                             (long)vofa.para.limit);
+#endif
         }
+        else if ((vofa.para.run_flag < 0.5f) && s_djvf_state == DJ_VF_RUNNING)
+        {
+            Debug_VofaRelease();
+            s_djvf_state = DJ_VF_STOP;
+            s_djvf_tick = now;
+            UART_Port_Printf(&uart1_port, "[dji_vofa] STOP (target cleared, current zeroed)\r\n");
+        }
+    }
+
+    switch (s_djvf_state)
+    {
+        case DJ_VF_WAIT_FB:
+            /* 等待首帧反馈到达 (验证 CAN1 接收 0x200+DJ_VF_TEST_ID 正常) */
+            if (DJ_VF_TEST_MOTOR->rx_once)
+            {
+                DJ_ClearAngle(DJ_VF_TEST_MOTOR); /* 上电位姿定为 0deg 参考 */
+                s_djvf_state = DJ_VF_STOP;
+                s_djvf_tick  = now;
+                s_djvf_wave_tick = now;
+                s_djvf_report_done = 1U;
+                UART_Port_Printf(&uart1_port,
+                                 "[dji_vofa] [PASS] fb ok (enc=%u spd=%d), idle=0deg ref.\r\n"
+                                 "[dji_vofa] send GO! to run, STP! to stop; see header for cmds.\r\n",
+                                 DJ_VF_TEST_MOTOR->angle, (int)DJ_VF_TEST_MOTOR->speed);
+            }
+            else if (now - s_djvf_tick >= 3000U)
+            {
+                s_djvf_tick = now;
+                UART_Port_Printf(&uart1_port,
+                                 "[dji_vofa] [FAIL] no fb in 3s (can_rx=%lu buserr=%lu esr=0x%08lX)\r\n",
+                                 (unsigned long)can1_bus.stats.rx_count,
+                                 (unsigned long)can1_bus.stats.bus_error,
+                                 (unsigned long)can1_bus.hcan->Instance->ESR);
+            }
+            break;
+
+        case DJ_VF_STOP:
+            /* 已停机: 不做自动阶跃, 直接落到底部共用波形段(目标恒 0, 可看停机是否真卸力) */
+            break;
+
+        case DJ_VF_RUNNING:
+#if DJ_VF_SPEED_MODE==0
+#if DJ_VF_AUTO_STEP==1
+            /* 自动阶跃: 每 DJ_VF_STEP_PERIOD_MS 在 0deg 与 DJ_VF_STEP_DEG 之间往返 */
+            if (now - s_djvf_step_tick >= DJ_VF_STEP_PERIOD_MS)
+            {
+                s_djvf_step_tick = now;
+                s_djvf_step_flag = (uint8_t)(!s_djvf_step_flag);
+                float step_angle = s_djvf_step_flag ? DJ_VF_STEP_DEG : 0.0f;
+                vofa.para.angle_target = step_angle; /* 同步暂存, 与 setAngle 保持一致 */
+            }
+#endif
+#else
+#if DJ_VF_AUTO_STEP_SPEED==1
+            /* 自动阶跃: 目标转速在 0 与 DJ_VF_SPEED_TGT 之间往返 */
+            if (now - s_djvf_step_tick >= DJ_VF_STEP_PERIOD_MS)
+            {
+                s_djvf_step_tick = now;
+                s_djvf_step_flag = (uint8_t)(!s_djvf_step_flag);
+                float step_rpm = s_djvf_step_flag ? DJ_VF_SPEED_TGT : 0.0f;
+                vofa.para.speed_target = step_rpm; /* 同步暂存, 与 setSpeed 保持一致 */
+            }
+#endif
+#endif
+            break;
+
+        default:
+            s_djvf_state = DJ_VF_WAIT_FB;
+            break;
+    }
+
+    /* 停机态与运行态都发波形(仅等首帧阶段不发): 保证 VOFA+ 数据流连续不断流 */
+    if ((s_djvf_state == DJ_VF_RUNNING || s_djvf_state == DJ_VF_STOP) &&
+        (now - s_djvf_wave_tick >= DJ_VF_WAVE_PERIOD_MS))
+    {
+        s_djvf_wave_tick = now;
+#if DJ_VF_SPEED_MODE==0
+        /* ANGLE 模式 6 通道:
+           ch0 目标角度(deg)  ch1 实际角度(deg)  ch2 角度环输出/限速(r/min)
+           ch3 实际转速(r/min) ch4 电流指令(mA)   ch5 角误差(deg) */
+        float ch[6];
+        ch[0] = vofa.para.angle_target;
+        ch[1] = DJ_VF_TEST_MOTOR->total_angle;
+        ch[2] = DJ_VF_TEST_MOTOR->PID_Angle.out;
+        ch[3] = (float)DJ_VF_TEST_MOTOR->speed;
+        ch[4] = (float)DJ_VF_TEST_MOTOR->setCurrent;
+        ch[5] = vofa.para.angle_target - DJ_VF_TEST_MOTOR->total_angle;
+        Vofa_SendFloats(&vofa, ch, 6);
+#else
+        /* SPEED 模式 6 通道:
+           ch0 目标转速(r/min) ch1 实际转速(r/min) ch2 电流指令(mA)
+           ch3 电流反馈(mA)     ch4 母线电压(V)     ch5 电机温度(degC) */
+        float ch[6];
+        ch[0] = vofa.para.speed_target;
+        ch[1] = (float)DJ_VF_TEST_MOTOR->speed;
+        ch[2] = (float)DJ_VF_TEST_MOTOR->setCurrent;
+        ch[3] = (float)DJ_VF_TEST_MOTOR->current;
+        ch[4] = (float)DJ_VF_TEST_MOTOR->voltage;
+        ch[5] = (float)DJ_VF_TEST_MOTOR->temperature;
+        Vofa_SendFloats(&vofa, ch, 6);
+#endif
     }
 #endif
 
@@ -1598,6 +2212,16 @@ void debug_run(void)
 #endif
 
 #if storage_debug==1
+    /* 周期性执行大疆电机闭环计算与 CAN 发送 (双重保障: TIM7 3ms 中断 + 主循环轮询) */
+    {
+        static uint32_t s_sg_dj_tick = 0;
+        if (now - s_sg_dj_tick >= 3U)
+        {
+            s_sg_dj_tick = now;
+            DJ_MotorRun();
+        }
+    }
+
     /* ---- 第11层 storage_debug: 旋转储物盘测试状态机(见文件头部流程说明) ----
        每步两拍: 下发后立刻核对(目标/状态/驱动已收) -> 等到位 -> 核对(槽位/误差/转动量) */
     switch (s_sg_state)
@@ -2010,10 +2634,10 @@ sg_step:
         if (!s_gt_sent)
         {
             uint8_t  ok  = 1U;
-            uint16_t exp = Grip_CloseAngle(0U); /* 力度 0% = 保底轻夹行程(非全闭) */
+            uint16_t exp = Grip_CloseAngle(0U); /* 闭合固定为 0° */
             s_gt_sent = 1U;
             Grip_Close(0U);
-            ok &= (uint8_t)((exp != GRIP_JAW_CLOSE_DEG) ? 1U : 0U); /* 下限比例生效 */
+            ok &= (uint8_t)((exp == GRIP_JAW_CLOSE_DEG) ? 1U : 0U); /* 闭合固定为 0° */
             ok &= (uint8_t)((Grip_GetJawAngle() == exp) ? 1U : 0U);
             ok &= (uint8_t)((Grip_GetJawState() == GRIP_JAW_CLOSING) ? 1U : 0U);
             ok &= Debug_GripPulseOk("jaw close 0%", GRIP_JAW_SERVO_CH, exp);
@@ -2489,6 +3113,527 @@ sg_step:
             UART_Port_Printf(&uart1_port,
                              "[msgcenter] loop heartbeat | pass=%lu fail=%lu\r\n",
                              (unsigned long)s_mc_pass_cnt, (unsigned long)s_mc_fail_cnt);
+        }
+    }
+#endif
+
+#if full_motion_debug==1
+    /* ---- 第14层 full_motion_debug: 全程运动检测状态机 ---- */
+    {
+        MotionSys_XY_State_e mst = MotionSys_XY_GetState();
+
+        /* XY 轴通信故障保护 */
+        if (mst == MS_XY_FAULT && s_fmt_state != FMT_FAULT)
+        {
+            UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] XY comm FAULT -> Stop\r\n");
+            MotionSys_XY_Stop();
+            s_fmt_fail++;
+            s_fmt_state = FMT_FAULT;
+            s_fmt_tick  = now;
+        }
+
+        switch (s_fmt_state)
+        {
+        case FMT_INIT:
+            /* 等待 3508 电机反馈建立 */
+            if (!Storage_HasFeedback())
+            {
+                if (now - s_fmt_tick >= 3000U)
+                {
+                    UART_Port_Printf(&uart1_port,
+                        "[full_motion] waiting CAN feedback for storage motor 3508...\r\n");
+                    s_fmt_tick = now;
+                }
+                break;
+            }
+
+            if (!s_fmt_sent)
+            {
+                /* 1. 首轮建立 3508 储物盘当前位置为槽位 0 */
+                if (!s_fmt_ref_set)
+                {
+                    Storage_SetReference(0U);
+                    s_fmt_ref_set = 1U;
+                }
+
+                /* 2. 重发步进绝对模式参数, 避免上电帧丢失导致相对累加跑飞 */
+                Emm_V5_Set_QPos_Params(MS_XY_MOTOR_A_ADDR, MS_XY_QPOS_VEL_RPM,
+                                       MS_XY_QPOS_ACC, 1U, false);
+                Emm_V5_Set_QPos_Params(MS_XY_MOTOR_B_ADDR, MS_XY_QPOS_VEL_RPM,
+                                       MS_XY_QPOS_ACC, 1U, false);
+
+                /* 3. 建立 XY 当前位置为原点 (0, 0) */
+                MotionSys_XY_SetPosition(0.0f, 0.0f);
+
+                /* 4. 舵机机构上电安全姿态: Z 轴升起, 夹爪闭合(防移动碰撞), 托盘回 0 */
+                Grip_ZUp();
+                Grip_Close(100U);
+                Tray_RotateTo(0U);
+
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port,
+                    "\r\n[full_motion] ====== Start Round %lu ======\r\n",
+                    (unsigned long)(s_fmt_round + 1U));
+                break;
+            }
+
+            /* 等待机构初始化动作执行完毕并停稳 */
+            if (Grip_IsBusy() || Tray_IsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_TRAY_ROTATE;
+            break;
+
+        case FMT_TRAY_ROTATE:
+            /* 步骤 1: 托盘转动 (0° -> 90°) */
+            if (!s_fmt_sent)
+            {
+                Tray_RotateTo(90U);
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 1/12: Tray rotating to 90 deg...\r\n");
+                break;
+            }
+            if (Tray_IsBusy())
+            {
+                if (now - s_fmt_tick >= FMT_TIMEOUT_MS)
+                {
+                    UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] Step 1/12: Tray rotate timeout!\r\n");
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                }
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 1/12: Tray arrived at 90 deg\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_XY_TO_MAX;
+            break;
+
+        case FMT_XY_TO_MAX:
+            /* 步骤 2: XY 从 (0, 0) 移动到运动最大位置 */
+            if (!s_fmt_sent)
+            {
+                if (MotionSys_XY_MoveTo(MS_XY_X_MAX, MS_XY_Y_MAX, FMT_XY_FEED_MM_S) != MS_XY_OK)
+                {
+                    UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] Step 2/12: MoveTo max pos enqueue failed!\r\n");
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                    break;
+                }
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port,
+                    "[full_motion] Step 2/12: XY moving from (0,0) to max (%ld.%01ld, %ld.%01ld) mm...\r\n",
+                    (long)MS_XY_X_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_X_MAX) % 100L) / 10L),
+                    (long)MS_XY_Y_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_Y_MAX) % 100L) / 10L));
+                break;
+            }
+            if (MotionSys_XY_IsBusy())
+            {
+                if (now - s_fmt_tick >= FMT_TIMEOUT_MS)
+                {
+                    UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] Step 2/12: XY move timeout!\r\n");
+                    MotionSys_XY_Stop();
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                }
+                break;
+            }
+            if (now - s_fmt_tick < FMT_XY_SETTLE_MS)
+            {
+                break;
+            }
+            {
+                float act_x = 0.0f, act_y = 0.0f;
+                MotionSys_XY_GetActualPos(&act_x, &act_y);
+                long cx = FMT_ToCenti(act_x);
+                long cy = FMT_ToCenti(act_y);
+                UART_Port_Printf(&uart1_port,
+                    "[full_motion] [PASS] Step 2/12: XY arrived at max, act=(%ld.%02ld, %ld.%02ld) mm\r\n",
+                    cx / 100L, FMT_Abs(cx % 100L),
+                    cy / 100L, FMT_Abs(cy % 100L));
+            }
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_Z_DOWN_1;
+            break;
+
+        case FMT_Z_DOWN_1:
+            /* 步骤 3: Z 轴下降到最大 (180°) */
+            if (!s_fmt_sent)
+            {
+                Grip_ZDown();
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 3/12: Z axis lowering to max (180 deg)...\r\n");
+                break;
+            }
+            if (Grip_ZIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 3/12: Z axis at bottom (180 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_JAW_OPEN_1;
+            break;
+
+        case FMT_JAW_OPEN_1:
+            /* 步骤 4: 打开夹爪 (270°) */
+            if (!s_fmt_sent)
+            {
+                Grip_Open();
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 4/12: Opening jaw (270 deg)...\r\n");
+                break;
+            }
+            if (Grip_JawIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 4/12: Jaw opened (270 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_JAW_CLOSE_1;
+            break;
+
+        case FMT_JAW_CLOSE_1:
+            /* 步骤 5: 夹爪闭合 (0°) */
+            if (!s_fmt_sent)
+            {
+                Grip_Close(100U);
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 5/12: Closing jaw (0 deg)...\r\n");
+                break;
+            }
+            if (Grip_JawIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 5/12: Jaw closed (0 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_Z_UP_1;
+            break;
+
+        case FMT_Z_UP_1:
+            /* 步骤 6: Z 轴上升 (0° 安全位) */
+            if (!s_fmt_sent)
+            {
+                Grip_ZUp();
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 6/12: Z axis rising to safe pos (0 deg)...\r\n");
+                break;
+            }
+            if (Grip_ZIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 6/12: Z axis at top (0 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_XY_TO_ORIGIN;
+            break;
+
+        case FMT_XY_TO_ORIGIN:
+            /* 步骤 7: 回到原点 (0, 0) */
+            if (!s_fmt_sent)
+            {
+                if (MotionSys_XY_MoveTo(0.0f, 0.0f, FMT_XY_FEED_MM_S) != MS_XY_OK)
+                {
+                    UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] Step 7/12: MoveTo origin failed!\r\n");
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                    break;
+                }
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 7/12: XY returning to origin (0, 0)...\r\n");
+                break;
+            }
+            if (MotionSys_XY_IsBusy())
+            {
+                if (now - s_fmt_tick >= FMT_TIMEOUT_MS)
+                {
+                    UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] Step 7/12: XY return timeout!\r\n");
+                    MotionSys_XY_Stop();
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                }
+                break;
+            }
+            if (now - s_fmt_tick < FMT_XY_SETTLE_MS)
+            {
+                break;
+            }
+            {
+                float act_x = 0.0f, act_y = 0.0f;
+                MotionSys_XY_GetActualPos(&act_x, &act_y);
+                long cx = FMT_ToCenti(act_x);
+                long cy = FMT_ToCenti(act_y);
+                UART_Port_Printf(&uart1_port,
+                    "[full_motion] [PASS] Step 7/12: XY at origin, act=(%ld.%02ld, %ld.%02ld) mm\r\n",
+                    cx / 100L, FMT_Abs(cx % 100L),
+                    cy / 100L, FMT_Abs(cy % 100L));
+            }
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_STORAGE_ROTATE;
+            break;
+
+        case FMT_STORAGE_ROTATE:
+            /* 步骤 8: 储物盒转动 (切下一个槽位 0~5) */
+            if (!s_fmt_sent)
+            {
+                s_fmt_slot = (uint8_t)((s_fmt_slot + 1U) % STORAGE_SLOT_NUM);
+                if (Storage_RotateToSlot(s_fmt_slot) != STORAGE_OK)
+                {
+                    UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] Step 8/12: Storage rotate call failed!\r\n");
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                    break;
+                }
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                {
+                    float tgt = Storage_GetTargetAngle();
+                    long dt = FMT_ToCenti(tgt);
+                    UART_Port_Printf(&uart1_port,
+                        "[full_motion] Step 8/12: Storage rotating to slot %u (target %ld.%02ld deg)...\r\n",
+                        (unsigned)s_fmt_slot, dt / 100L, FMT_Abs(dt % 100L));
+                }
+                break;
+            }
+            if (Storage_IsBusy())
+            {
+                if (now - s_fmt_tick >= FMT_TIMEOUT_MS)
+                {
+                    UART_Port_Printf(&uart1_port, "[full_motion] [FAIL] Step 8/12: Storage rotate timeout!\r\n");
+                    Storage_ClearFault();
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                }
+                break;
+            }
+            if (!Storage_IsSlotArrived())
+            {
+                if (now - s_fmt_tick >= 1000U)
+                {
+                    UART_Port_Printf(&uart1_port,
+                        "[full_motion] [FAIL] Step 8/12: Storage slot not arrived, fault=%u\r\n",
+                        (unsigned)Storage_IsFault());
+                    Storage_ClearFault();
+                    s_fmt_fail++;
+                    s_fmt_state = FMT_FAULT;
+                    s_fmt_tick  = now;
+                }
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            {
+                float act_ang = Storage_GetActualAngle();
+                long da = FMT_ToCenti(act_ang);
+                UART_Port_Printf(&uart1_port,
+                    "[full_motion] [PASS] Step 8/12: Storage at slot %u, angle=%ld.%02ld deg\r\n",
+                    (unsigned)s_fmt_slot, da / 100L, FMT_Abs(da % 100L));
+            }
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_Z_DOWN_2;
+            break;
+
+        case FMT_Z_DOWN_2:
+            /* 步骤 9: Z 轴下降到最大 (180°) */
+            if (!s_fmt_sent)
+            {
+                Grip_ZDown();
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 9/12: Z axis lowering to max (180 deg)...\r\n");
+                break;
+            }
+            if (Grip_ZIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 9/12: Z axis at bottom (180 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_JAW_OPEN_2;
+            break;
+
+        case FMT_JAW_OPEN_2:
+            /* 步骤 10: 打开夹爪 (270°) */
+            if (!s_fmt_sent)
+            {
+                Grip_Open();
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 10/12: Opening jaw (270 deg)...\r\n");
+                break;
+            }
+            if (Grip_JawIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 10/12: Jaw opened (270 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_JAW_CLOSE_2;
+            break;
+
+        case FMT_JAW_CLOSE_2:
+            /* 步骤 11: 夹爪闭合 (0°) */
+            if (!s_fmt_sent)
+            {
+                Grip_Close(100U);
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 11/12: Closing jaw (0 deg)...\r\n");
+                break;
+            }
+            if (Grip_JawIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 11/12: Jaw closed (0 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_Z_UP_2;
+            break;
+
+        case FMT_Z_UP_2:
+            /* 步骤 12: 上升 (0° 安全位) */
+            if (!s_fmt_sent)
+            {
+                Grip_ZUp();
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                UART_Port_Printf(&uart1_port, "[full_motion] Step 12/12: Z axis rising to safe pos (0 deg)...\r\n");
+                break;
+            }
+            if (Grip_ZIsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick < FMT_SETTLE_MS)
+            {
+                break;
+            }
+            UART_Port_Printf(&uart1_port, "[full_motion] [PASS] Step 12/12: Z axis at top (0 deg)\r\n");
+            s_fmt_pass++;
+            s_fmt_sent  = 0U;
+            s_fmt_tick  = now;
+            s_fmt_state = FMT_REPORT;
+            break;
+
+        case FMT_REPORT:
+            /* 轮末汇总: 托盘复位(回到 0°), 打印通过统计, 等待后进入下一轮 */
+            if (!s_fmt_sent)
+            {
+                Tray_RotateTo(0U);
+                s_fmt_round++;
+                UART_Port_Printf(&uart1_port,
+                    "[full_motion] ====== Round %lu Complete: pass=%lu fail=%lu, next in %ums ======\r\n",
+                    (unsigned long)s_fmt_round, (unsigned long)s_fmt_pass, (unsigned long)s_fmt_fail,
+                    (unsigned)FMT_ROUND_GAP_MS);
+                s_fmt_sent = 1U;
+                s_fmt_tick = now;
+                break;
+            }
+            if (Tray_IsBusy())
+            {
+                break;
+            }
+            if (now - s_fmt_tick >= FMT_ROUND_GAP_MS)
+            {
+                s_fmt_sent  = 0U;
+                s_fmt_tick  = now;
+                s_fmt_state = FMT_INIT;
+            }
+            break;
+
+        case FMT_FAULT:
+            /* 故障恢复: 延时后尝试清故障并重启轮次 */
+            if (now - s_fmt_tick >= FMT_FAULT_RETRY_MS)
+            {
+                UART_Port_Printf(&uart1_port, "[full_motion] Attempting recovery from FAULT...\r\n");
+                Storage_ClearFault();
+                s_fmt_sent  = 0U;
+                s_fmt_tick  = now;
+                s_fmt_state = FMT_INIT;
+            }
+            break;
+
+        default:
+            s_fmt_state = FMT_INIT;
+            break;
         }
     }
 #endif

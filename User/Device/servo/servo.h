@@ -32,11 +32,12 @@ typedef enum {
 /*  配置宏                                                                     */
 /* ========================================================================== */
 
-#define SERVO_ANGLE_MAX 135    /* ±135° 模式的角度上限(度) */
-#define SERVO_ANGLE_270_MAX 270 /* 0~270° 模式的角度上限(度) */
-#define SERVO_MIN_US    500    /* -135° / 0°   脉宽(µs) */
-#define SERVO_CENTER_US 1500   /*    0° / 135° 脉宽(µs) */
-#define SERVO_MAX_US    2500   /* +135° / 270° 脉宽(µs) */
+#define SERVO_ANGLE_MAX     135 /* ±135° 模式的角度上限(度) */
+#define SERVO_ANGLE_180_MAX 180 /* 0~180° 模式的角度上限(度, Z轴升降舵机专用) */
+#define SERVO_ANGLE_270_MAX 270 /* 0~270° 模式的角度上限(度, 夹爪开合与托盘专用) */
+#define SERVO_MIN_US        500 /* 0° 对应脉宽(µs) */
+#define SERVO_CENTER_US    1500 /* 90°(180°舵机) / 135°(270°舵机) 中位脉宽(µs) */
+#define SERVO_MAX_US       2500 /* 180°(180°舵机) / 270°(270°舵机) 满位脉宽(µs) */
 
 /* ========================================================================== */
 /*  舵机接口                                                                   */
@@ -57,6 +58,14 @@ void Servo_Init(void);
   * @note   需先 Servo_Init(); 角度为绝对量, 舵机开环无位置反馈
   */
 void Servo_SetAngle_135(uint32_t channel, int16_t angle);
+
+/**
+  * @brief  0~180° 舵机角度控制 (专用于 Z 轴升降舵机)
+  * @param  channel TIM_CHANNEL_1 / TIM_CHANNEL_2 / TIM_CHANNEL_3
+  * @param  angle   角度, 0 ~ 180 度(超限自动钳位, 负值钳到 0)
+  *                 0°→500µs, 90°→1500µs(中位), 180°→2500µs
+  */
+void Servo_SetAngle_180(uint32_t channel, int16_t angle);
 
 /**
   * @brief  0~270° 舵机角度控制(同一行程的另一种角度原点约定)

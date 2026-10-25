@@ -29,6 +29,11 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "debug.h"
+#include "app.h"
+#include "host_comm.h"
+#include "drv_can.h"
+#include "drv_uart.h"
+#include "task_it.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -38,6 +43,11 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* ========================================================================== */
+/*  【系统运行模式一键切换】                                                  */
+/*  - SYSTEM_MODE_APP:   上位机业务主控模式 (USB CDC 通讯 + 智能分拣全闭环)     */
+/*  - SYSTEM_MODE_DEBUG: 调试自检模式 (运行 debug.h 中开启的分层/全程自检)     */
+/* ========================================================================== */
 
 /* USER CODE END PD */
 
@@ -100,7 +110,9 @@ int main(void)
   MX_TIM7_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-  debug_init();
+  Driver_CAN1_Init();                       /* CAN1: 登记 -> 全收滤波 -> 启动外设 -> 使能中断 */
+  Driver_UART1_Init();                      /* USART1: DMA 空闲接收与串口重定向 */
+  Task_IT_Init();                           /* TIM7 1ms 硬件节拍与定时任务框架初始化 */
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -119,7 +131,6 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    debug_run();
   }
   /* USER CODE END 3 */
 }

@@ -32,8 +32,8 @@ extern "C" {
 /*  配置宏                                                                     */
 /* ========================================================================== */
 
-#define M3508_DEC  19 /* 3508 减速比 */
-#define M2006_DEC  36 /* 2006 减速比 */
+#define M3508_DEC  (3591.0f / 187.0f) /* 3508 行星减速比官方精确值 (约 19.203209) */
+#define M2006_DEC  36.0f              /* 2006 减速比 */
 
 #define MAX_CURRENT  16384  /* 最大电流 (mA, 有符号) */
 #define MIN_CURRENT -16384  /* 最小电流 */
@@ -90,7 +90,7 @@ typedef struct
   uint8_t  method;       /* DJ_ControllMethod_e */
   uint8_t  mode;         /* DJ_MotorMode_e */
   volatile uint8_t initialized;
-  uint16_t dec;          /* 减速比 */
+  float    dec;          /* 减速比 (float 防浮点整除截断) */
 
   /* 反馈(CAN 中断更新) */
   uint16_t angle;        /* 编码器原始值 0~8191 */
@@ -98,6 +98,8 @@ typedef struct
   uint8_t  rx_once;      /* 是否已收到首帧反馈(首帧用于捕获零点, 跳过绕圈检测) */
   int16_t  speed;        /* 实时转速(有符号) */
   int16_t  current;      /* 实时电流(有符号) */
+  int16_t  voltage;      /* 母线电压(V, 反馈帧 data[6..7] 右移 8) */
+  int16_t  temperature;  /* 电机温度(degC, 反馈帧 data[6]) */
   int32_t  round_count;  /* 累计圈数(跨 8192 翻转累加) */
   int64_t  total_ecd;    /* 64位无损累计编码器脉冲数 (防长期连续旋转 float 有效位丢失) */
   float    total_angle;  /* 折算后的总角度(度, 已除减速比) */

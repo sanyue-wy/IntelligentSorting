@@ -56,6 +56,9 @@
 #include "host_comm.h"
 #include "motion_sys_XY.h" /* MotionSys_XY_* */
 #include "grip.h"          /* Grip_*: 夹爪双舵机(Z 轴升降 + 开合), 见 grip.h */
+#include "tray.h"          /* Tray_*: 托盘机构, 见 tray.h */
+#include "storage.h"       /* Storage_*: 旋转储物格机构, 见 storage.h */
+#include "dji_3508.h"      /* DJ_Init / DJ_Motor3508 */
 #include "drv_usb.h"       /* USB_Init / USB_Transmit_Data */
 #include "drv_tim.h"       /* tim7_timer / TIM_Timer_Subscribe */
 #include "stepmotor.h"     /* StepMotor_ZDT: 首次运动前 F1 应答诊断 */
@@ -149,6 +152,7 @@ static uint8_t  s_usb_ok;         /* USB 已配置且最近一次发送成功/�
 static volatile uint8_t  s_deadline_active;
 static volatile uint32_t s_deadline;
 static volatile uint8_t  s_timeout_flag; /* 超时到期(TIM7 置, 主循环清) */
+static volatile uint8_t  s_req_ack_reply;/* 收到重复帧请求立即补发 ACK 状态帧 */
 
 #if (HOST_LINK_TIMEOUT_MS > 0U)
 static volatile uint32_t s_last_rx_tick; /* 最后受理时刻(HAL_GetTick) */
@@ -188,6 +192,9 @@ static uint8_t  s_progress;            /* 0~100 */
 static uint8_t  s_grip_state;   /* HOST_GRIP_ST_* */
 static uint8_t  s_grip_final;   /* 本次动作到位后的终态 */
 static uint8_t  s_grip_moving;
+
+/* ---- 储物盘(FAULT 由 storage 惰性判定, 这里只做边沿触发上报) ---- */
+static uint8_t  s_storage_fault_reported; /* 已置粘滞错误并上报过, 等 CLEAR 才复位 */
 
 /* ---- 统计 ---- */
 static HostCommStats_t s_stats;
@@ -410,50 +417,79 @@ static void Host_EstopApply(void)
   }
 }
 
+void HostComm_ClearAlarm(void)
+{
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  s_error = 0U;
+  s_estop = 0U;
+  __set_PRIMASK(primask);
+  if (MotionSys_XY_GetState() == MS_XY_FAULT)
+  {
+    MotionSys_XY_Stop(); /* Stop 兼清 FAULT(主循环上下文发帧) */
+  }
+  /* 储物盘 FAULT 也是内部锁存: 不清则后续旋转指令一律被 ERR_FAULT 拒绝 */
+  Storage_ClearFault();
+  s_storage_fault_reported = 0U; /* 清报警后若再次故障, 允许重新上报 */
+  Host_MotionAbort();
+  s_cancel_active   = 0U;
+  s_fault_seen      = 0U;
+  s_deadline_active = 0U;
+  s_timeout_flag    = 0U;
+  s_job_active      = 0U;
+  s_res_valid       = 0U;
+  s_res_new         = 0U;
+  s_progress        = 0U;
+}
+
+/* 辅助机构(托盘/储物盘)指令失败: 置粘滞错误 + 串口诊断打印。
+   这些模块的开环/闭环下发失败不会体现在运动系统状态里, 若不置错, 上位机
+   只会看到正常 ACK 而机构不动, 现场无从区分"没收到指令"和"指令被拒" */
+static void Host_AuxErr(uint16_t bit, const char *what)
+{
+  Host_ErrSet(bit);
+  UART_Port_Printf(&uart1_port, "[host] [FAIL] %s -> err=0x%04X\r\n",
+                   what, (unsigned)bit);
+}
+
+/* 储物盘返回码 -> 错误位: 无反馈/未初始化归 INTERNAL(查 CAN 与初始化顺序),
+   槽位越界归 PARAM, 忙/故障归 INTERNAL(上一次未了结, 需清报警) */
+static uint16_t Host_StorageErrBits(Storage_Result_e ret)
+{
+  switch (ret)
+  {
+  case STORAGE_OK:             return 0U;
+  case STORAGE_ERR_PARAM:      return HOST_ERR_PARAM;
+  case STORAGE_ERR_NOT_INIT:
+  case STORAGE_ERR_NO_FEEDBACK:
+  case STORAGE_ERR_BUSY:
+  case STORAGE_ERR_FAULT:
+  default:                     return HOST_ERR_INTERNAL;
+  }
+}
+
+/* 储物盘下发结果统一处理: 成功静默, 失败置错并打印 */
+static void Host_StorageDispatch(Storage_Result_e ret, const char *what)
+{
+  if (ret != STORAGE_OK)
+  {
+    Host_AuxErr(Host_StorageErrBits(ret), what);
+  }
+}
+
 /**
   * @brief  分发一条已受理命令(主循环上下文)
   * @note   顺序: 清报警 -> 急停(同帧并存时急停生效, 安全优先)
-  *         -> 急停锁存期拒绝其余命令 -> 取消任务 -> 夹爪 -> 运动。
+  *         -> 业务层钩子 -> 急停锁存期拒绝其余命令 -> 取消任务 -> 夹爪 -> 运动。
   *         任务归属: 动作帧(MOTION/GRIP)按 TASK_ID 分组, 新 TASK_ID 视为
   *         接替上一任务(未了结则以"失败"了结)。
   */
 static void HostComm_Dispatch(const HostCmd_t *cmd, uint32_t now)
 {
-  /* --- 若业务层注册了接管钩子, 优先由业务层处理 --- */
-  if (s_cmd_hook != NULL)
-  {
-    if ((cmd->flags & (HOST_FLAG_MOTION | HOST_FLAG_GRIP | HOST_FLAG_PERMIT)) &&
-        (!s_job_active || cmd->task_id != s_job_task))
-    {
-      HostJob_Reset(cmd->task_id);
-    }
-    if (s_cmd_hook(cmd))
-    {
-      return;
-    }
-  }
-
-  /* --- bit3 清报警: 清 ERROR+急停锁存, FAULT 复位, 回到待机 --- */
+  /* --- bit3 清报警: 无论业务层是否接管, 底层必须彻底清 ERROR+急停锁存+超时, 回到待机 --- */
   if (cmd->flags & HOST_FLAG_CLEAR)
   {
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-    s_error = 0U;
-    s_estop = 0U;
-    __set_PRIMASK(primask);
-    if (MotionSys_XY_GetState() == MS_XY_FAULT)
-    {
-      MotionSys_XY_Stop(); /* Stop 兼清 FAULT(主循环上下文发帧) */
-    }
-    Host_MotionAbort();
-    s_cancel_active   = 0U;
-    s_fault_seen      = 0U;
-    s_deadline_active = 0U;
-    s_job_active      = 0U;
-    s_res_valid       = 0U;
-    s_res_new         = 0U;
-    s_progress        = 0U;
-    return;
+    HostComm_ClearAlarm();
   }
 
   /* --- bit2 急停(锁存): 中止当前任务 --- */
@@ -469,6 +505,26 @@ static void HostComm_Dispatch(const HostCmd_t *cmd, uint32_t now)
     {
       HostRes_EmitAbort(HOST_STAGE_ABORT);
     }
+  }
+
+  /* --- 若业务层注册了接管钩子, 交由业务层消费处理 --- */
+  if (s_cmd_hook != NULL)
+  {
+    if ((cmd->flags & (HOST_FLAG_MOTION | HOST_FLAG_GRIP | HOST_FLAG_PERMIT)) &&
+        (!s_job_active || cmd->task_id != s_job_task))
+    {
+      HostJob_Reset(cmd->task_id);
+    }
+    if (s_cmd_hook(cmd))
+    {
+      return;
+    }
+  }
+
+  /* 若单发 CLEAR 或 ESTOP 且未携带后续运动/夹爪命令, 即可直接返回 */
+  if ((cmd->flags & (HOST_FLAG_CLEAR | HOST_FLAG_ESTOP)) &&
+      !(cmd->flags & (HOST_FLAG_CANCEL | HOST_FLAG_MOTION | HOST_FLAG_GRIP)))
+  {
     return;
   }
 
@@ -552,6 +608,55 @@ static void HostComm_Dispatch(const HostCmd_t *cmd, uint32_t now)
     default:
       Host_ErrSet(HOST_ERR_PARAM); /* 校验层已拦, 防御分支 */
       break;
+    }
+  }
+
+  /* --- bit6 / Z 轴升降指令 (Byte 22) --- */
+  if ((cmd->flags & HOST_FLAG_Z) || cmd->z_cmd != HOST_Z_HOLD)
+  {
+    if (cmd->z_cmd == HOST_Z_UP)
+    {
+      (void)Grip_ZUp();
+    }
+    else if (cmd->z_cmd == HOST_Z_DOWN)
+    {
+      (void)Grip_ZDown();
+    }
+  }
+
+  /* --- bit7 / 辅助机构 (托盘/储物格分度, Byte 23-25) ---
+     返回码必须接住: 储物盘在无 CAN 反馈 / 未初始化 / 槽位越界 / 忙 时会
+     直接拒绝下发, 丢弃返回码会让上位机只看到正常 ACK 却纹丝不动, 无从排查 */
+  if ((cmd->flags & HOST_FLAG_AUX) || cmd->tray_cmd != HOST_TRAY_HOLD || cmd->storage_cmd != HOST_STORAGE_HOLD)
+  {
+    if (cmd->tray_cmd == HOST_TRAY_SHAKE)
+    {
+      if (Tray_RotateTo(30U) != TRAY_OK) /* 震动/摆角 30° 抖料 */
+      {
+        Host_AuxErr(HOST_ERR_INTERNAL, "tray shake");
+      }
+    }
+    else if (cmd->tray_cmd == HOST_TRAY_HOME)
+    {
+      if (Tray_Home() != TRAY_OK)
+      {
+        Host_AuxErr(HOST_ERR_INTERNAL, "tray home");
+      }
+    }
+
+    if (cmd->storage_cmd == HOST_STORAGE_STEP_CCW)
+    {
+      /* 模块口径: delta>0 = 槽位增大 = 顺时针(next), 见 storage.h */
+      Host_StorageDispatch(Storage_RotateBySlot(-1), "storage ccw");
+    }
+    else if (cmd->storage_cmd == HOST_STORAGE_STEP_CW)
+    {
+      Host_StorageDispatch(Storage_RotateBySlot(1), "storage cw");
+    }
+    else if (cmd->storage_cmd == HOST_STORAGE_GOTO_SLOT)
+    {
+      Host_StorageDispatch(Storage_RotateToSlot((uint8_t)(cmd->storage_param % 6U)),
+                           "storage goto");
     }
   }
 
@@ -703,9 +808,9 @@ static void HostComm_BuildReport(uint8_t *b, uint8_t state, uint8_t grip,
   b[25] = s_progress;
   b[26] = s_res_flags;
   b[27] = s_res_stage;
-  b[28] = 0U; /* RESERVED[4] 全零(代替 CRC) */
-  b[29] = 0U;
-  b[30] = 0U;
+  b[28] = (uint8_t)(Grip_ZIsBusy() ? 2U : 0U); /* Z 轴状态: 0=UP, 1=DOWN, 2=MOVING */
+  b[29] = (uint8_t)(Tray_IsBusy() ? 1U : 0U);   /* 托盘状态: 0=IDLE, 1=MOVING */
+  b[30] = (uint8_t)Storage_GetSlot();          /* 储物盘当前槽位 0~5 */
   b[31] = 0U;
 }
 
@@ -732,6 +837,13 @@ void HostComm_Init(void)
   s_grip_is_open = 0U;
   s_first_move   = 1U; /* 首次运动前显式使能(见 Dispatch) */
 
+  /* 托盘机构初始化 */
+  Tray_Init();
+
+  /* 旋转储物盘: DJI 3508 电机编号 1, M3508, PID 模式 */
+  DJ_Init(STORAGE_MOTOR, STORAGE_MOTOR_CAN_ID, M3508, PID_METHOD);
+  Storage_Init(STORAGE_MOTOR);
+
   /* USB CDC 绑定本模块接收回调(与 usb_debug 互斥, 见 debug.h 分层说明) */
   USB_Init(HostComm_OnRx);
 
@@ -739,6 +851,11 @@ void HostComm_Init(void)
   TIM_Timer_Subscribe(&tim7_timer, HostComm_Tick, HOST_REPORT_MS);
 
   s_inited = 1U;
+}
+
+bool HostComm_IsInited(void)
+{
+  return (s_inited != 0U);
 }
 
 void HostComm_Tick(void)
@@ -836,6 +953,22 @@ void HostComm_Poll(void)
       s_res_flags |= HOST_RES_CONFIRM;
     }
     s_grip_is_open = 0U;
+  }
+
+  /* ---- 3.1 储物盘状态机推进(惰性判定, 必须有人查询才会收敛) ---- */
+  (void)Storage_GetState();
+
+  /* FAULT 边沿触发: storage 的超时/反馈丢失只由上面这次推进惰性发现, 不主动
+     置错的话上位机要等下一条指令被拒(ERR_FAULT)才知道盘卡住了。这里首次
+     进入 FAULT 即置粘滞错误, 交给第 8 步的 error 变化判定立即补发一帧,
+     故障不会静默; 已上报过则不重复置错(靠 CLEAR_ALARM 复位)。 */
+  if (Storage_IsFault() && !s_storage_fault_reported)
+  {
+    s_storage_fault_reported = 1U;
+    Host_ErrSet(HOST_ERR_INTERNAL);
+    UART_Port_Printf(&uart1_port,
+                     "[host] [FAIL] storage FAULT (timeout/no-rx) -> err=0x%04X\r\n",
+                     (unsigned)HOST_ERR_INTERNAL);
   }
 
   /* ---- 4. 运动完成判定(IDLE=队列排空; 零长段视为已到位) ---- */
@@ -976,7 +1109,8 @@ void HostComm_Poll(void)
        否则主循环会按自身速率空转刷 tx_error 与统计(台架曾见 seq≈34k 而
        实际只发出 899 帧) */
     uint8_t pos_changed = (x_um != s_sent_x || y_um != s_sent_y);
-    uint8_t semantic = (!s_sent_valid || s_res_new ||
+    uint8_t periodic_due = (now - s_last_pos_ms) >= 100U; /* 10Hz 保底周期遥测上报，即使无运动也保持实时流 */
+    uint8_t semantic = (!s_sent_valid || s_res_new || s_req_ack_reply || periodic_due ||
                         ack != s_sent_ack || error != s_sent_error ||
                         state != s_sent_state || grip != s_sent_grip ||
                         task != s_sent_task);
@@ -992,7 +1126,8 @@ void HostComm_Poll(void)
       case USBD_OK: /* 发送成功: 记录已发快照, SEQ 随成功发走的帧推进 */
         s_tx_seq++;
         s_stats.tx_frames++;
-        s_sent_valid = 1U;
+        s_sent_valid    = 1U;
+        s_req_ack_reply = 0U;
         s_sent_ack   = ack;
         s_sent_error = error;
         s_sent_state = state;
@@ -1106,10 +1241,11 @@ static void HostComm_OnFrame(const uint8_t *f)
 
   seq = H_GetU16(&f[5]);
 
-  /* 3) SEQ 去重(主机重发): 静默重 ACK, 不再执行 */
+  /* 3) SEQ 去重(主机重发): 维持 ACK 并触发立即补发当前状态帧, 不再重复执行命令 */
   if (s_seq_valid && seq == s_ack_seq)
   {
     s_stats.rx_dup++;
+    s_req_ack_reply = 1U; /* 触发 Poll 立即补发当前 ACK 帧 */
 #if (HOST_LINK_TIMEOUT_MS > 0U)
     s_last_rx_tick = SysTime_GetMs();
 #endif
@@ -1117,9 +1253,13 @@ static void HostComm_OnFrame(const uint8_t *f)
   }
 
   /* 4) 字段范围(拒绝即不 ACK)
-     GRIP_CMD 只允许 0/1/2; 其余字段(坐标/超时)按协议定长取用,
+     GRIP_CMD 只允许 0/1/2, Z/TRAY/STORAGE_CMD 各只允许其枚举范围;
+     其余字段(坐标/超时)按协议定长取用,
      MOTION_VALID/GRIP_VALID 决定坐标/夹爪是否生效, 由 Dispatch 门控 */
-  if (f[19] > HOST_GRIP_CLOSE)
+  if (f[19] > HOST_GRIP_CLOSE ||
+      f[22] > HOST_Z_DOWN ||
+      f[23] > HOST_TRAY_HOME ||
+      f[24] > HOST_STORAGE_GOTO_SLOT)
   {
     s_stats.rx_rej++;
     Host_ErrSet(HOST_ERR_PARAM);
@@ -1133,13 +1273,17 @@ static void HostComm_OnFrame(const uint8_t *f)
     return;
   }
 
-  cmd.seq         = seq;
-  cmd.task_id     = H_GetU32(&f[7]);
-  cmd.x_um        = (int32_t)H_GetU32(&f[11]);
-  cmd.y_um        = (int32_t)H_GetU32(&f[15]);
-  cmd.flags       = f[4];
-  cmd.grip_cmd    = f[19];
-  cmd.timeout_ms  = H_GetU16(&f[20]);
+  cmd.seq           = seq;
+  cmd.task_id       = H_GetU32(&f[7]);
+  cmd.x_um          = (int32_t)H_GetU32(&f[11]);
+  cmd.y_um          = (int32_t)H_GetU32(&f[15]);
+  cmd.flags         = f[4];
+  cmd.grip_cmd      = f[19];
+  cmd.timeout_ms    = H_GetU16(&f[20]);
+  cmd.z_cmd         = f[22];
+  cmd.tray_cmd      = f[23];
+  cmd.storage_cmd   = f[24];
+  cmd.storage_param = f[25];
 
   s_fifo[s_fifo_head % HOST_CMD_FIFO_LEN] = cmd;
   s_fifo_head++; /* 先写数据后推进 head: 消费者可见性保证(中断不嵌套本回调) */

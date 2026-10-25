@@ -31,6 +31,7 @@
 #include "dji_3508.h"
 #include "stepmotor.h"
 #include "debug.h"
+#include "drv_uart.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -136,7 +137,19 @@ void StartDefaultTask(void *argument)
   /* init code for USB_DEVICE */
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN StartDefaultTask */
+#if (SYSTEM_RUN_MODE == SYSTEM_MODE_DEBUG)
+  debug_init();
+  UART_Port_Printf(&uart1_port, "[system] Booting in DEBUG Mode (FreeRTOS Unified)\r\n");
+  /* Infinite loop */
+  for(;;)
+  {
+    debug_run();
+    osDelay(5U);
+  }
+#elif (SYSTEM_RUN_MODE == SYSTEM_MODE_APP)
+  HostComm_Init();
   App_Init();
+  UART_Port_Printf(&uart1_port, "[system] Booting in APP Mode (Host Online)\r\n");
   /* Infinite loop */
   for(;;)
   {
@@ -144,6 +157,7 @@ void StartDefaultTask(void *argument)
     App_Poll();
     osDelay(APP_POLL_INTERVAL_MS);
   }
+#endif
   /* USER CODE END StartDefaultTask */
 }
 
@@ -178,14 +192,13 @@ void StartMotorCtrlTask(void *argument)
 }
 
 /**
-  * @brief  20ms 低优先级遥测与调试任务: 串口输出与调试诊断
+  * @brief  低优先级遥测与空闲监控任务 (原 debug_run 已在 DefaultTask 中依据模式执行, 此处避免双主抢占)
   */
 void StartTelemetryTask(void *argument)
 {
   for (;;)
   {
-    debug_run();
-    osDelay(20U);
+    osDelay(1000U);
   }
 }
 

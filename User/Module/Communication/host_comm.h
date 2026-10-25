@@ -109,11 +109,31 @@ extern "C" {
 #define HOST_FLAG_CLEAR    0x08U /* bit3: 清报警(清除 ERROR + 急停锁存) */
 #define HOST_FLAG_CANCEL   0x10U /* bit4: 取消当前任务 */
 #define HOST_FLAG_PERMIT   0x20U /* bit5: 整机上位机许可信号(允许执行抓取) */
+#define HOST_FLAG_Z        0x40U /* bit6: Z 轴升降动作有效 */
+#define HOST_FLAG_AUX      0x80U /* bit7: 托盘/储物格辅助机构动作有效 */
 
 /* ---- 下行 GRIP_CMD ---- */
 #define HOST_GRIP_HOLD     0U    /* 保持不动 */
 #define HOST_GRIP_OPEN     1U    /* 张开 */
 #define HOST_GRIP_CLOSE    2U    /* 闭合 */
+
+/* ---- 下行 Z_CMD (Byte 22) ---- */
+#define HOST_Z_HOLD        0U    /* 保持 */
+#define HOST_Z_UP          1U    /* Z 轴抬起至安全高度 */
+#define HOST_Z_DOWN        2U    /* Z 轴下潜至取放件高度 */
+
+/* ---- 下行 TRAY_CMD (Byte 23) ---- */
+#define HOST_TRAY_HOLD     0U    /* 保持 */
+#define HOST_TRAY_SHAKE    1U    /* 托盘震动 / 翻转 (抖料) */
+#define HOST_TRAY_HOME     2U    /* 托盘复位至原点 (0°) */
+
+/* ---- 下行 STORAGE_CMD (Byte 24) ---- */
+#define HOST_STORAGE_HOLD      0U /* 保持 */
+/* 注意方向口径: 模块的 delta_slot > 0 = 槽位增大 = 顺时针(next), 见 storage.h,
+   故逆时针必须传 -1。上位机侧不要按"逆时针为正"直觉填 +, 会转反。 */
+#define HOST_STORAGE_STEP_CCW  1U /* 逆时针旋转 60° (-1格) */
+#define HOST_STORAGE_STEP_CW   2U /* 顺时针旋转 60° (+1格) */
+#define HOST_STORAGE_GOTO_SLOT 3U /* 定位到指定槽位 (0~5) */
 
 /* ---- 上行 FLAGS ---- */
 #define HOST_UF_TASK_DONE  0x02U /* bit1: 任务刚结束, 本帧为结果事件补发 */
@@ -216,13 +236,17 @@ extern "C" {
 /* 下行帧解析结果(命令队列元素) */
 typedef struct
 {
-  uint16_t seq;        /* SEQ */
-  uint32_t task_id;    /* TASK_ID */
-  int32_t  x_um;       /* X, 0.001mm */
-  int32_t  y_um;       /* Y, 0.001mm */
-  uint8_t  flags;      /* FLAGS(原始值) */
-  uint8_t  grip_cmd;   /* GRIP_CMD */
-  uint16_t timeout_ms; /* TIMEOUT */
+  uint16_t seq;           /* SEQ */
+  uint32_t task_id;       /* TASK_ID */
+  int32_t  x_um;          /* X, 0.001mm */
+  int32_t  y_um;          /* Y, 0.001mm */
+  uint8_t  flags;         /* FLAGS(原始值) */
+  uint8_t  grip_cmd;      /* GRIP_CMD */
+  uint16_t timeout_ms;    /* TIMEOUT */
+  uint8_t  z_cmd;         /* Byte 22: Z 轴动作指令 (HOST_Z_*) */
+  uint8_t  tray_cmd;      /* Byte 23: 托盘动作指令 (HOST_TRAY_*) */
+  uint8_t  storage_cmd;   /* Byte 24: 储物格动作指令 (HOST_STORAGE_*) */
+  uint8_t  storage_param; /* Byte 25: 储物格参数 (槽位 0~5) */
 } HostCmd_t;
 
 /* 上行状态帧解析结果(供上位机或外部调用解包) */
@@ -242,6 +266,9 @@ typedef struct
   uint8_t  progress;     /* 进度百分比 (0~100) */
   uint8_t  res_flags;    /* 任务结果标志 HOST_RES_* */
   uint8_t  res_stage;    /* 失败/中止阶段 HOST_STAGE_* */
+  uint8_t  z_state;      /* Byte 28: Z轴状态 (0=UP, 1=DOWN, 2=MOVING) */
+  uint8_t  tray_state;   /* Byte 29: 托盘状态 (0=IDLE, 1=MOVING) */
+  uint8_t  storage_slot; /* Byte 30: 储物盘当前槽位 (0~5) */
 } HostStatus_t;
 
 /* 运行统计(中断写, 主循环读) */
@@ -281,6 +308,11 @@ typedef struct
 void HostComm_Init(void);
 
 /**
+  * @brief  查询 HostComm 是否已初始化
+  */
+bool HostComm_IsInited(void);
+
+/**
   * @brief  主循环调用: 排空命令队列(清报警/急停/取消/夹爪/运动依规格分发),
   *         夹爪到位与任务结束判定, 命令超时善后, 按事件触发发送状态上报
   * @note   每圈调用即可; 仅在事件发生时发帧(首帧/ACK/错误/状态/位置变化/
@@ -312,6 +344,11 @@ typedef bool (*HostCmdHook_fn)(const HostCmd_t *cmd);
   * @param  hook: 返回 true 表示该命令由业务层接管消费, 底层不再走缺省分发
   */
 void HostComm_RegisterCmdHook(HostCmdHook_fn hook);
+
+/**
+  * @brief  复位底层通信报警、急停锁存与任务上下文(回到 IDLE 待命)
+  */
+void HostComm_ClearAlarm(void);
 
 /**
   * @brief  业务层通知: 任务执行成功

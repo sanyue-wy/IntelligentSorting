@@ -72,18 +72,22 @@ extern "C" {
 /* ========================================================================== */
 
 /* 旋转速度上限 = 角度环输出(PID_Angle.max_out, 即速度环给定 r/min)上限。
-   3508 减速比 19: 盘输出轴转速 = 该值 / 19 (r/min)。取 9000 时盘约 8.9rpm,
-   一格 60° 约 1.1s; 台架振动作响就往下降 */
-#define STORAGE_SPEED_RPM        9000.0f
+   3508 减速比 19: 盘输出轴转速 = 该值 / 19 (r/min)。取 6000 时盘约 6.0rpm (1格60°约1.6s) */
+#define STORAGE_SPEED_RPM        1200.0f
 
-/* 到位判定: |角度误差| <= 该值(度)视为到位 */
-#define STORAGE_ARRIVE_DEG       6.0f
+/* 到位判定: |角度误差| <= 该值(度)视为到位 (设为 1.5°, 兼顾对准精度与到位判断的干脆性) */
+#define STORAGE_ARRIVE_DEG       1.5f
 
-/* 到位判定: 速度低于该值(r/min, 减速前)且误差在容差内(收尾防过冲) */
-#define STORAGE_ARRIVE_SPEED     400.0f
+/* 角度环死区(度): 误差进入该带后目标被拉到实测值、输出归零,
+   收尾不再较劲, 消除纯 P 位置环在收敛末段的抖动/过冲;
+   必须大于 STORAGE_ARRIVE_DEG, 否则死区内仍可能来回穿越容差导致保持计时反复重置 */
+#define STORAGE_ANGLE_DEADBAND   3.0f
+
+/* 到位判定: 速度低于该值(r/min, 减速前)且误差在容差内(收尾防过冲, 30 RPM 对应盘面约 1.5 RPM) */
+#define STORAGE_ARRIVE_SPEED     30.0f
 
 /* 到位连续保持该时长(ms)才认账, 过滤过冲/振荡瞬间穿过容差 */
-#define STORAGE_ARRIVE_HOLD_MS   60U
+#define STORAGE_ARRIVE_HOLD_MS   80U
 
 /* 旋转超时(ms): 超出则置 STORAGE_FAULT_TIMEOUT, 停机(电流归零),
    并允许上位机重新下发。按最坏情况(相邻槽 60° + 起停)留足裕量 */

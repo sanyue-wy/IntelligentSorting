@@ -159,7 +159,7 @@ void App_Poll(void)
             Tray_Home();
             Grip_Init();
             Grip_ZUp();
-            Grip_Open();
+            Grip_Close(APP_GRIP_FORCE_PCT); /* 闭合防移动干涉 */
             s_app.sub_step = 1U;
             break;
         }
@@ -294,27 +294,50 @@ void App_Poll(void)
         break;
 
     case APP_STATE_GRIP_DOWN:
-        /* 阶段 5: 夹爪张开并下潜 */
+        /* 阶段 5: 到达坐标点, 先 Z 轴下潜, 再夹爪打开 */
         if (s_app.sub_step == 0U)
         {
-            Grip_Open();
-            Grip_ZDown();
+            Grip_ZDown(); /* 先 Z 轴下潜, 夹爪维持闭合防碰撞 */
             s_app.sub_step = 1U;
             break;
         }
-        if (Grip_IsBusy())
+        if (s_app.sub_step == 1U)
         {
-            if (now - s_app.state_tick >= APP_TIMEOUT_GRIP_MS)
+            if (Grip_ZIsBusy())
             {
+                if (now - s_app.state_tick >= APP_TIMEOUT_GRIP_MS)
+                {
 #if (APP_DEBUG_PRINT == 1)
-                UART_Port_Printf(&uart1_port, "[app] [FAIL] Grip Z down timeout!\r\n");
+                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Grip Z down timeout!\r\n");
 #endif
-                HostComm_ReportFail(HOST_STAGE_GRIP, HOST_ERR_TIMEOUT);
-                App_SetState(APP_STATE_ERROR);
+                    HostComm_ReportFail(HOST_STAGE_GRIP, HOST_ERR_TIMEOUT);
+                    App_SetState(APP_STATE_ERROR);
+                }
+                break;
             }
+            /* Z 轴下潜到位, 打开夹爪 */
+            Grip_Open();
+            s_app.sub_step = 2U;
             break;
         }
-        App_SetState(APP_STATE_GRIP_CLOSE);
+        if (s_app.sub_step == 2U)
+        {
+            if (Grip_JawIsBusy())
+            {
+                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 2U))
+                {
+#if (APP_DEBUG_PRINT == 1)
+                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Grip open timeout!\r\n");
+#endif
+                    HostComm_ReportFail(HOST_STAGE_GRIP, HOST_ERR_TIMEOUT);
+                    App_SetState(APP_STATE_ERROR);
+                }
+                break;
+            }
+            /* 夹爪张开到位, 进入闭合抓取阶段 */
+            App_SetState(APP_STATE_GRIP_CLOSE);
+            break;
+        }
         break;
 
     case APP_STATE_GRIP_CLOSE:
@@ -325,7 +348,7 @@ void App_Poll(void)
             s_app.sub_step = 1U;
             break;
         }
-        if (Grip_IsBusy())
+        if (Grip_JawIsBusy())
         {
             if (now - s_app.state_tick >= APP_TIMEOUT_GRIP_MS)
             {
@@ -358,8 +381,8 @@ void App_Poll(void)
             HostComm_ReportFail(HOST_STAGE_GRIP, HOST_ERR_GRIPFAIL);
             s_app.has_task = false;
 
-            /* 夹爪安全复位 (张开并抬起) */
-            Grip_Open();
+            /* 夹爪安全复位 (闭合并抬起, 防碰撞) */
+            Grip_Close(APP_GRIP_FORCE_PCT);
             Grip_ZUp();
             App_SetState(APP_STATE_GRIP_FAIL);
         }
@@ -439,33 +462,93 @@ void App_Poll(void)
         break;
 
     case APP_STATE_RELEASE:
-        /* 阶段 11: 放置区夹爪张开释放工件 */
+        /* 阶段 11: 放置区工件释放: 到位后先下潜 -> 开爪释放 -> 合爪 -> 抬起 -> 再移动归位 */
         if (s_app.sub_step == 0U)
         {
-            Grip_Open();
+            Grip_ZDown(); /* 1. 先 Z 轴下潜 */
             s_app.sub_step = 1U;
             break;
         }
-        if (Grip_IsBusy())
+        if (s_app.sub_step == 1U)
         {
-            if (now - s_app.state_tick >= APP_TIMEOUT_GRIP_MS)
+            if (Grip_ZIsBusy())
             {
+                if (now - s_app.state_tick >= APP_TIMEOUT_GRIP_MS)
+                {
 #if (APP_DEBUG_PRINT == 1)
-                UART_Port_Printf(&uart1_port, "[app] [FAIL] Grip release timeout!\r\n");
+                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Release Z down timeout!\r\n");
 #endif
-                HostComm_ReportFail(HOST_STAGE_PLACE, HOST_ERR_TIMEOUT);
-                App_SetState(APP_STATE_ERROR);
+                    HostComm_ReportFail(HOST_STAGE_PLACE, HOST_ERR_TIMEOUT);
+                    App_SetState(APP_STATE_ERROR);
+                }
+                break;
             }
+            /* 2. Z 轴下潜到位, 打开夹爪释放工件 */
+            Grip_Open();
+            s_app.sub_step = 2U;
             break;
         }
-
-        /* 工件已释放, 归位返回机械原点 */
+        if (s_app.sub_step == 2U)
+        {
+            if (Grip_JawIsBusy())
+            {
+                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 2U))
+                {
 #if (APP_DEBUG_PRINT == 1)
-        UART_Port_Printf(&uart1_port, "[app] Released! Returning home (%.2f, %.2f)...\r\n",
-                         APP_HOME_X_MM, APP_HOME_Y_MM);
+                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Release jaw open timeout!\r\n");
 #endif
-        MotionSys_XY_MoveTo(APP_HOME_X_MM, APP_HOME_Y_MM, APP_FEED_RETURN_MM_S);
-        App_SetState(APP_STATE_RETURN_HOME);
+                    HostComm_ReportFail(HOST_STAGE_PLACE, HOST_ERR_TIMEOUT);
+                    App_SetState(APP_STATE_ERROR);
+                }
+                break;
+            }
+            /* 3. 开爪到位, 闭合夹爪防移动干涉 */
+            Grip_Close(APP_GRIP_FORCE_PCT);
+            s_app.sub_step = 3U;
+            break;
+        }
+        if (s_app.sub_step == 3U)
+        {
+            if (Grip_JawIsBusy())
+            {
+                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 3U))
+                {
+#if (APP_DEBUG_PRINT == 1)
+                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Release jaw close timeout!\r\n");
+#endif
+                    HostComm_ReportFail(HOST_STAGE_PLACE, HOST_ERR_TIMEOUT);
+                    App_SetState(APP_STATE_ERROR);
+                }
+                break;
+            }
+            /* 4. 合爪到位, 安全抬起 Z 轴 */
+            Grip_ZUp();
+            s_app.sub_step = 4U;
+            break;
+        }
+        if (s_app.sub_step == 4U)
+        {
+            if (Grip_ZIsBusy())
+            {
+                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 4U))
+                {
+#if (APP_DEBUG_PRINT == 1)
+                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Release Z up timeout!\r\n");
+#endif
+                    HostComm_ReportFail(HOST_STAGE_PLACE, HOST_ERR_TIMEOUT);
+                    App_SetState(APP_STATE_ERROR);
+                }
+                break;
+            }
+            /* 5. Z 轴抬起安全高度到位, 然后再启动 XY 移动归位机械原点 */
+#if (APP_DEBUG_PRINT == 1)
+            UART_Port_Printf(&uart1_port, "[app] Released and retracted! Returning home (%.2f, %.2f)...\r\n",
+                             APP_HOME_X_MM, APP_HOME_Y_MM);
+#endif
+            MotionSys_XY_MoveTo(APP_HOME_X_MM, APP_HOME_Y_MM, APP_FEED_RETURN_MM_S);
+            App_SetState(APP_STATE_RETURN_HOME);
+            break;
+        }
         break;
 
     case APP_STATE_RETURN_HOME:
@@ -532,14 +615,14 @@ bool App_OnHostCommand(const HostCmd_t *cmd)
     if (cmd->flags & HOST_FLAG_CLEAR)
     {
         App_ClearAlarm();
-        return true;
+        return false; /* 允许继续向下穿透, 确保底层 host_comm 也彻底复位 */
     }
 
     /* 2. 急停 */
     if (cmd->flags & HOST_FLAG_ESTOP)
     {
         App_TriggerEStop();
-        return true;
+        return false; /* 允许继续向下穿透, 确保底层 host_comm 也锁存急停 */
     }
 
     /* 急停锁存期拒绝其他命令 */
@@ -577,6 +660,18 @@ bool App_OnHostCommand(const HostCmd_t *cmd)
     /* 5. 运动任务触发 (下发 X, Y 坐标, 量化对齐至 0.1mm 网格) */
     if (cmd->flags & HOST_FLAG_MOTION)
     {
+        /* 若 task_id == 0: 视为上位机单步调试点动/单轴位移, 不接管进入全流程分拣状态机,
+           直接返回 false 穿透至 host_comm.c 调用原生 MotionSys_XY_MoveTo 独立执行 */
+        if (cmd->task_id == 0U)
+        {
+#if (APP_DEBUG_PRINT == 1)
+            float jog_x = (float)((int32_t)(cmd->x_um + (cmd->x_um >= 0 ? 50 : -50)) / 100) * 0.1f;
+            float jog_y = (float)((int32_t)(cmd->y_um + (cmd->y_um >= 0 ? 50 : -50)) / 100) * 0.1f;
+            UART_Port_Printf(&uart1_port, "[app] Jog motion passthrough: (X=%.2f, Y=%.2f)\r\n", jog_x, jog_y);
+#endif
+            return false;
+        }
+
         s_app.target_x_mm     = (float)((int32_t)(cmd->x_um + (cmd->x_um >= 0 ? 50 : -50)) / 100) * 0.1f;
         s_app.target_y_mm     = (float)((int32_t)(cmd->y_um + (cmd->y_um >= 0 ? 50 : -50)) / 100) * 0.1f;
         s_app.current_task_id = cmd->task_id;
@@ -613,6 +708,9 @@ void App_ClearAlarm(void)
     MotionSys_XY_Stop();
     Grip_ZUp();
     Grip_Open();
+
+    /* 同步复位底层通讯模块报警与任务上下文 */
+    HostComm_ClearAlarm();
 
 #if (APP_DEBUG_PRINT == 1)
     UART_Port_Printf(&uart1_port, "[app] Alarm cleared, returning to IDLE.\r\n");

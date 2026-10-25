@@ -42,20 +42,24 @@ extern "C" {
 #define GRIP_JAW_SERVO_CH  SERVO_CH_2 /* 舵机2: 夹爪开合 (TIM1_CH2 / PE11) */
 
 /* ========================================================================== */
-/*  机构行程 (0~270° 舵机; 角度方向按机械安装改)                                */
+/*  机构行程 (Z 轴 0~180° 舵机, 夹爪开合 0~270° 舵机)                           */
 /* ========================================================================== */
 
-/* Z 轴升降: 角度越大越靠下(远离 XY 行程), 取值 0~270 */
-#define GRIP_Z_UP_DEG     0U     /* 抬起位: 不挡 XY 运动                        */
-#define GRIP_Z_DOWN_DEG   180U   /* 取件位: 降到料位                            */
-#define GRIP_Z_SAFE_DEG   GRIP_Z_UP_DEG /* 上电安全位(同抬起位)                 */
+/* Z 轴升降: 0~180° 舵机 (TIM1_CH1 / PE9), 角度越大越靠下(远离 XY 行程) */
+#define GRIP_Z_MIN_DEG    0U     /* 行程下限 (0°) */
+#define GRIP_Z_MAX_DEG    180U   /* 行程上限 (180°) */
+#define GRIP_Z_UP_DEG     0U     /* 抬起位: 不挡 XY 运动 (0°) */
+#define GRIP_Z_DOWN_DEG   180U   /* 取件位: 降到工作料位 (180°) */
+#define GRIP_Z_SAFE_DEG   GRIP_Z_UP_DEG /* 上电安全位(同抬起位 0°) */
 
-/* 夹爪开合: 张开角 -> 全闭角(力度 100% 时的角度) */
-#define GRIP_JAW_OPEN_DEG    10U  /* 张开角(0~270°) */
-#define GRIP_JAW_CLOSE_DEG   200U /* 全闭角(0~270°) */
+/* 夹爪开合: 0~270° 舵机 (TIM1_CH2 / PE11), 两种状态: 闭合 0°, 张开 270° */
+#define GRIP_JAW_MIN_DEG     0U   /* 行程下限 (0°) */
+#define GRIP_JAW_MAX_DEG     270U /* 行程上限 (270°) */
+#define GRIP_JAW_CLOSE_DEG   0U   /* 闭合角 (0°) */
+#define GRIP_JAW_OPEN_DEG    270U /* 张开角 (270°) */
 
-/* 力度下限对应的闭合行程比例: 力度 0% 仍走这么多行程(保底轻夹, 防舵机堵转) */
-#define GRIP_JAW_FORCE_FLOOR 0.30f
+/* 力度下限对应的闭合行程比例(两种固定状态下保持 0 供兼容) */
+#define GRIP_JAW_FORCE_FLOOR 0.0f
 
 /* ========================================================================== */
 /*  动作时长 (开环: 按时间判"到位"; 与舵机实际速度对齐后调整)                    */
