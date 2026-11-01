@@ -4,6 +4,13 @@
  *          基于静态对象池架构, 彻底去除动态内存分配, 临界区精细化瘦身
  * @version 2.0
  * @date    2026-10-17
+ *
+ * @warning 本模块当前【没有任何业务调用】。任务间通信实际走的是
+ *          HostComm 的命令队列、App 状态结构体与各 Module 的查询式接口;
+ *          MessageCenter 只在 debug.h 第 13 层(msgcenter_debug)的自检
+ *          TC1~TC7 中被使用, 作为将来接入前的验证资产保留。
+ *          接入注意: 临界区是 PRIMASK 关中断(MC_ENTER/EXIT_CRITICAL),
+ *          不可在中断里发布/订阅; 队列深度默认 1(邮箱模式, 新消息覆盖旧消息)。
  */
 
 #include "messagecenter.h"

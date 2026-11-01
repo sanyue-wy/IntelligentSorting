@@ -53,8 +53,6 @@ extern "C" {
 
 #define MS_XY_RESOLUTION_MM        0.1f   /* XY 笛卡尔坐标分辨率网格: 0.1mm */
 #define MS_XY_ARRIVE_TOLERANCE_MM  0.1f   /* 物理实际到位判定容差: 0.1mm */
-/* 0.1mm 对应的电机微步脉冲数: 80 pulses/mm * 0.1mm = 8 pulses (整脉冲, 零截断误差) */
-#define MS_XY_PULSES_PER_RES_UNIT  8U
 
 /* ========================================================================== */
 /*  机械参数 (GT2 20齿同步轮直驱, 无减速比)                                     */

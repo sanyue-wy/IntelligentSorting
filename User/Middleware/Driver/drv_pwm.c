@@ -20,8 +20,8 @@
 /**
   ******************************************************************************
   * 与 drv_can 同构, 并做了如下取舍:
-  * 1. 一个输出通道封装为一个 PWM_ChannelObject 对象; 对外只有 Init / SetDuty /
-  *    SetPulse / Start / Stop, 业务层不接触 CCR/ARR 寄存器;
+  * 1. 一个输出通道封装为一个 PWM_ChannelObject 对象; 对外只有 Init / SetPulse,
+  *    业务层不接触 CCR/ARR 寄存器;
   * 2. 时间基不沿用 CubeMX 写死的 PSC/ARR: 第一个接入该定时器的通道按
   *    freq_hz 与运行时实测的定时器时钟重算(复用 drv_tim 的计算工具),
   *    换主频/换板卡不需要改驱动;
@@ -35,28 +35,11 @@
 static PWM_ChannelObject *s_pwm_registry[PWM_CHANNEL_MAX_INSTANCES];
 static uint8_t s_pwm_count = 0;
 
-/* TIM2_CH1 对象实例 */
-PWM_ChannelObject pwm_tim2_ch1;
-
 /* Private function declarations ---------------------------------------------*/
 
 /* Private functions ----------------------------------------------------------*/
 
 /* Exported functions ---------------------------------------------------------*/
-
-/**
-  * @brief  TIM2_CH1 驱动接入入口: 绑定 htim2 通道 1, 1kHz, 初始占空比 0
-  * @note   必须在 MX_TIM2_Init 之后调用; 频率/通道按实际负载修改;
-  *         引脚需在 CubeMX 配为 TIM2_CH1 复用推挽, 否则引脚上无波形
-  * @retval 无(失败进入 Error_Handler)
-  */
-void Driver_TIM2_PWM_Init(void)
-{
-  if (PWM_Channel_Init(&pwm_tim2_ch1, &htim2, TIM_CHANNEL_1, "TIM2_CH1", 1000U, 0U) != 0)
-  {
-    Error_Handler();
-  }
-}
 
 /**
   * @brief  初始化并接入一个 PWM 输出通道
@@ -182,29 +165,6 @@ uint8_t PWM_Channel_Init(PWM_ChannelObject *ch, TIM_HandleTypeDef *htim, uint32_
 }
 
 /**
-  * @brief  设置占空比
-  * @param  ch            通道对象
-  * @param  duty_permille 千分比 0~1000(1000 = 常高)
-  * @retval 0 成功; 1 参数错误
-  */
-uint8_t PWM_Channel_SetDuty(PWM_ChannelObject *ch, uint16_t duty_permille)
-{
-  uint32_t compare;
-
-  if (ch == NULL || ch->htim == NULL || duty_permille > 1000U)
-  {
-    return 1;
-  }
-
-  compare = (uint32_t)(((uint64_t)ch->period_ticks * duty_permille) / 1000U);
-  __HAL_TIM_SET_COMPARE(ch->htim, ch->channel, compare);
-
-  ch->duty = duty_permille;
-  ch->stats.set_count++;
-  return 0;
-}
-
-/**
   * @brief  按脉宽设置输出(舵机/步进驱动等按脉宽工作的负载用)
   * @param  ch      通道对象
   * @param  pulse_us 高电平脉宽(微秒), 不得超过 PWM 周期
@@ -234,31 +194,4 @@ uint8_t PWM_Channel_SetPulse(PWM_ChannelObject *ch, uint32_t pulse_us)
   ch->duty = (uint16_t)(((uint64_t)compare * 1000U) / ch->period_ticks);
   ch->stats.set_count++;
   return 0;
-}
-
-/**
-  * @brief  启动该通道 PWM 输出
-  * @retval 0 成功; 1 参数错误; 2 HAL 失败
-  */
-uint8_t PWM_Channel_Start(PWM_ChannelObject *ch)
-{
-  if (ch == NULL || ch->htim == NULL)
-  {
-    return 1;
-  }
-  return (HAL_TIM_PWM_Start(ch->htim, ch->channel) == HAL_OK) ? 0 : 2;
-}
-
-/**
-  * @brief  停止该通道 PWM 输出
-  * @retval 0 成功; 1 参数错误; 2 HAL 失败
-  * @note   同定时器还有其它通道在输出时, 定时器计数不会停
-  */
-uint8_t PWM_Channel_Stop(PWM_ChannelObject *ch)
-{
-  if (ch == NULL || ch->htim == NULL)
-  {
-    return 1;
-  }
-  return (HAL_TIM_PWM_Stop(ch->htim, ch->channel) == HAL_OK) ? 0 : 2;
 }

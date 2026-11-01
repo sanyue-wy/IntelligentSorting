@@ -308,11 +308,6 @@ typedef struct
 void HostComm_Init(void);
 
 /**
-  * @brief  查询 HostComm 是否已初始化
-  */
-bool HostComm_IsInited(void);
-
-/**
   * @brief  主循环调用: 排空命令队列(清报警/急停/取消/夹爪/运动依规格分发),
   *         夹爪到位与任务结束判定, 命令超时善后, 按事件触发发送状态上报
   * @note   每圈调用即可; 仅在事件发生时发帧(首帧/ACK/错误/状态/位置变化/
@@ -386,32 +381,6 @@ void HostComm_PackCmd(uint8_t out_frame[HOST_FRAME_LEN], const HostCmd_t *cmd);
   * @return true=校验成功并解析完成, false=帧头或版本不匹配
   */
 bool HostComm_UnpackStatus(const uint8_t in_frame[HOST_FRAME_LEN], HostStatus_t *out_status);
-
-/**
-  * @brief  快速构造【目标位置移动】指令帧 (单位: mm)
-  */
-void HostComm_BuildMoveCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq, uint32_t task_id,
-                           float x_mm, float y_mm, uint16_t timeout_ms);
-
-/**
-  * @brief  快速构造【整机上位机抓取许可 (PERMIT)】指令帧
-  */
-void HostComm_BuildPermitCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq, uint32_t task_id);
-
-/**
-  * @brief  快速构造【急停 (ESTOP)】指令帧
-  */
-void HostComm_BuildEstopCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq);
-
-/**
-  * @brief  快速构造【清除报警与复位 (CLEAR)】指令帧
-  */
-void HostComm_BuildClearCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq);
-
-/**
-  * @brief  快速构造【取消当前任务 (CANCEL)】指令帧
-  */
-void HostComm_BuildCancelCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq, uint32_t task_id);
 
 #ifdef __cplusplus
 }

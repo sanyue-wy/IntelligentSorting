@@ -48,7 +48,6 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/Middleware/Driver/drv_can.c
     User/Middleware/Driver/drv_usb.c
     User/Middleware/Algorithm/Controller/pid.c
-    User/Middleware/Algorithm/Controller/feedforward.c
     User/Middleware/Algorithm/Controller/td.c
     User/Device/Tool/Debug_vofa/vofa.c
     User/Device/StepMotor/stepmotor_ZDT.c

@@ -94,16 +94,6 @@ extern "C" {
  */
 #define APP_GRIP_FORCE_PCT          100U
 
-/**
- * @brief 托盘开机复位目标角度 (度): 默认 0°
- */
-#define APP_TRAY_HOME_DEG           0U
-
-/**
- * @brief 托盘开机自检旋转测试角度 (度): 旋转到此角度以确认舵机响应正常, 0 表示仅复位不转动
- */
-#define APP_TRAY_CHECK_DEG          0U
-
 /* ========================================================================== */
 /*  【超时保护与时钟节拍配置】单位: ms, 动作超过此时限自动触发异常善后           */
 /* ========================================================================== */
@@ -159,16 +149,6 @@ typedef enum
     APP_STATE_ESTOP             /**< 13: 急停锁存态 (机构全停, 坚决不执行新动作) */
 } AppState_e;
 
-/**
- * @brief 异物检测回调函数指针类型 (返回 true 表示检测到有异物阻挡, false 为正常无异物)
- */
-typedef bool (*App_ForeignDetectHook_fn)(void);
-
-/**
- * @brief 抓取检测回调函数指针类型 (返回 true 表示成功抓取工件, false 为抓空/掉落)
- */
-typedef bool (*App_GraspCheckHook_fn)(void);
-
 /* ========================================================================== */
 /*  对外接口                                                                   */
 /* ========================================================================== */
@@ -204,18 +184,9 @@ const char *App_GetStateName(AppState_e st);
 bool App_OnHostCommand(const HostCmd_t *cmd);
 
 /**
- * @brief  注册自定义异物检测函数 (若不注册则按宏开关/开环默认)
- */
-void App_RegisterForeignDetectHook(App_ForeignDetectHook_fn hook);
-
-/**
- * @brief  注册自定义抓取检测函数 (若不注册则按宏开关/开环默认)
- */
-void App_RegisterGraspCheckHook(App_GraspCheckHook_fn hook);
-
-/**
  * @brief  执行异物检测
  * @return true: 检测到异物报警; false: 正常无异物
+ * @note   当前硬件无异物传感器, 仅由 APP_SIMULATE_FOREIGN_OBJ 强制模拟
  */
 bool App_DetectForeignObject(void);
 

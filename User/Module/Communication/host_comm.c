@@ -853,11 +853,6 @@ void HostComm_Init(void)
   s_inited = 1U;
 }
 
-bool HostComm_IsInited(void)
-{
-  return (s_inited != 0U);
-}
-
 void HostComm_Tick(void)
 {
   uint32_t now = SysTime_GetMs();
@@ -1375,81 +1370,12 @@ bool HostComm_UnpackStatus(const uint8_t in_frame[HOST_FRAME_LEN], HostStatus_t 
   out_status->gripper   = in_frame[20];
   out_status->error     = H_GetU16(&in_frame[21]);
   out_status->ack_seq   = H_GetU16(&in_frame[23]);
-  out_status->progress  = in_frame[25];
-  out_status->res_flags = in_frame[26];
-  out_status->res_stage = in_frame[27];
+  out_status->progress     = in_frame[25];
+  out_status->res_flags    = in_frame[26];
+  out_status->res_stage    = in_frame[27];
+  out_status->z_state      = in_frame[28]; /* 与 HostComm_BuildReport 的 [28..30] 对应 */
+  out_status->tray_state   = in_frame[29];
+  out_status->storage_slot = in_frame[30];
 
   return true;
 }
-
-void HostComm_BuildMoveCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq, uint32_t task_id,
-                           float x_mm, float y_mm, uint16_t timeout_ms)
-{
-  HostCmd_t cmd;
-  cmd.seq        = seq;
-  cmd.task_id    = task_id;
-  cmd.flags      = HOST_FLAG_MOTION;
-  cmd.x_um       = (int32_t)(x_mm * 1000.0f + (x_mm >= 0.0f ? 0.5f : -0.5f));
-  cmd.y_um       = (int32_t)(y_mm * 1000.0f + (y_mm >= 0.0f ? 0.5f : -0.5f));
-  cmd.grip_cmd   = HOST_GRIP_HOLD;
-  cmd.timeout_ms = timeout_ms;
-
-  HostComm_PackCmd(out_frame, &cmd);
-}
-
-void HostComm_BuildPermitCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq, uint32_t task_id)
-{
-  HostCmd_t cmd;
-  cmd.seq        = seq;
-  cmd.task_id    = task_id;
-  cmd.flags      = HOST_FLAG_PERMIT;
-  cmd.x_um       = 0;
-  cmd.y_um       = 0;
-  cmd.grip_cmd   = HOST_GRIP_HOLD;
-  cmd.timeout_ms = 0;
-
-  HostComm_PackCmd(out_frame, &cmd);
-}
-
-void HostComm_BuildEstopCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq)
-{
-  HostCmd_t cmd;
-  cmd.seq        = seq;
-  cmd.task_id    = 0;
-  cmd.flags      = HOST_FLAG_ESTOP;
-  cmd.x_um       = 0;
-  cmd.y_um       = 0;
-  cmd.grip_cmd   = HOST_GRIP_HOLD;
-  cmd.timeout_ms = 0;
-
-  HostComm_PackCmd(out_frame, &cmd);
-}
-
-void HostComm_BuildClearCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq)
-{
-  HostCmd_t cmd;
-  cmd.seq        = seq;
-  cmd.task_id    = 0;
-  cmd.flags      = HOST_FLAG_CLEAR;
-  cmd.x_um       = 0;
-  cmd.y_um       = 0;
-  cmd.grip_cmd   = HOST_GRIP_HOLD;
-  cmd.timeout_ms = 0;
-
-  HostComm_PackCmd(out_frame, &cmd);
-}
-
-void HostComm_BuildCancelCmd(uint8_t out_frame[HOST_FRAME_LEN], uint16_t seq, uint32_t task_id)
-{
-  HostCmd_t cmd;
-  cmd.seq        = seq;
-  cmd.task_id    = task_id;
-  cmd.flags      = HOST_FLAG_CANCEL;
-  cmd.x_um       = 0;
-  cmd.y_um       = 0;
-  cmd.grip_cmd   = HOST_GRIP_HOLD;
-  cmd.timeout_ms = 0;
-
-  HostComm_PackCmd(out_frame, &cmd);
-}
-

@@ -3,12 +3,7 @@
 #include "drv_tim.h"
 #include "drv_uart.h"
 #include "dji_3508.h"
-
-/* ========================================================================== */
-/*  Chassis 模块尚未落地: 弱符号占位, 真实实现(强符号)落地后自动覆盖         */
-/* ========================================================================== */
-__attribute__((weak)) void Chassis_YawControl(void) {}
-__attribute__((weak)) void Chassis_Run(void) {}
+#include "main.h"       /* LED_HEARTBEAT_TOGGLE */
 
 /**
   * @brief  统一注册定时中断: 所有周期任务都在这里挂到 drv_tim 的节拍上
@@ -35,13 +30,8 @@ void MM_TIM_Callback(void)
     if (++count >= 99)
     {
         /***********程序运行指示灯************/
-        HAL_GPIO_TogglePin(GPIOH, GPIO_PIN_10); /* PH10 每 0.1s 翻转, 肉眼验证 1ms 节拍 */
+        LED_HEARTBEAT_TOGGLE(); /* PH10 每 0.1s 翻转, 肉眼验证 1ms 节拍 */
 
         count = 0;
     }
-}
-
-void Task_it_callback(void)
-{
-    /* 电机实时控制逻辑已迁移至 FreeRTOS MotorCtrlTask 任务 */
 }

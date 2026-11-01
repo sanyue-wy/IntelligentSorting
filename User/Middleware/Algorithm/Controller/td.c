@@ -48,27 +48,3 @@ void TD_Clear(TD_t *td)
   td->DX      = 0.0f;
   td->DDX     = 0.0f;
 }
-
-/**
-  * @brief  计算一步跟踪
-  * @note   半隐式欧拉积分: 先更新速度再更新位置, 比显式积分稳定
-  */
-float TD_Calculate(TD_t *td, float input)
-{
-  float err;
-
-  if (td == NULL)
-  {
-    return 0.0f;
-  }
-
-  td->Input = input;
-  err = input - td->X;
-
-  /* 临界阻尼二阶系统: 无超拍地收敛到输入, 状态量即为平滑导数 */
-  td->DDX = td->R * td->R * err - 2.0f * td->R * td->DX;
-  td->DX += td->DDX * td->ControlPeriod;
-  td->X += td->DX * td->ControlPeriod;
-
-  return td->X;
-}

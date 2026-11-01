@@ -219,27 +219,3 @@ void PID_Reset_Integral(PID_Controller_t *pid)
     pid->ITerm = 0.0f;
   }
 }
-
-/**
-  * @brief  获取本拍输出值
-  */
-float PID_Get_Out(const PID_Controller_t *pid)
-{
-  return (pid != NULL) ? pid->Output : 0.0f;
-}
-
-/**
-  * @brief  获取积分项
-  */
-float PID_Get_ITerm(const PID_Controller_t *pid)
-{
-  return (pid != NULL) ? pid->ITerm : 0.0f;
-}
-
-/**
-  * @brief  获取本拍误差
-  */
-float PID_Get_Err(const PID_Controller_t *pid)
-{
-  return (pid != NULL) ? pid->Err : 0.0f;
-}

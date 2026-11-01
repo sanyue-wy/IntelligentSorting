@@ -52,7 +52,7 @@ extern "C" {
 
 /* 默认模式配置 (若 main.c 未重定义则以此为准) */
 #ifndef SYSTEM_RUN_MODE
-#define SYSTEM_RUN_MODE     SYSTEM_MODE_DEBUG
+#define SYSTEM_RUN_MODE     SYSTEM_MODE_APP
 #endif
 
 /* 板载心跳指示灯配置 (PH10, 推挽输出) */

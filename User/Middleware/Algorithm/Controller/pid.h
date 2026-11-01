@@ -100,25 +100,6 @@ typedef struct
     uint8_t Improve;
 } PID_Controller_t;
 
-/**
-  * @brief  阻抗控制(原样保留自参考实现)
-  */
-typedef struct
-{
-    float Kp;
-    float Kd;
-    float dp;
-    float dv;
-    float t;
-    float out;
-} Impedance_t;
-
-static inline float Impedance_Calc(Impedance_t *imp)
-{
-    imp->out = imp->Kp * imp->dp + imp->Kd * imp->dv + imp->t;
-    return imp->out;
-}
-
 /* Exported functions ---------------------------------------------------------*/
 
 /**
@@ -151,10 +132,6 @@ float PID_Calculate(PID_Controller_t *pid, float measure, float ref);
   * @brief  积分清零(积分分离/工况切换后手动复位用)
   */
 void PID_Reset_Integral(PID_Controller_t *pid);
-
-float PID_Get_Out(const PID_Controller_t *pid);
-float PID_Get_ITerm(const PID_Controller_t *pid);
-float PID_Get_Err(const PID_Controller_t *pid);
 
 #ifdef __cplusplus
 }

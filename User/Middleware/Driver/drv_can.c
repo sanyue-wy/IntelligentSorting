@@ -28,7 +28,8 @@
   *    保证中断触发时对象必然已就绪;
   * 3. 接收分发同时提供两种粒度: 按 ID 精确订阅(参考实现一的多回调能力,
   *    以静态观察者表实现)与总线级兜底回调(参考实现二的单回调用法);
-  * 4. 周期发送沿用参考实现二的帧表 + 分频节拍方案, 由定时器调用 CAN_Bus_Tick 驱动。
+  * 4. 发送侧: 有空闲邮箱直发, 邮箱满则进软件 FIFO; 邮箱完成中断与
+  *    CAN_Bus_Tick(定时器节拍)共同推进队列, 中断里不阻塞等待。
   ******************************************************************************
   */
 
@@ -42,6 +43,11 @@ CAN_BusObject can1_bus;
 
 static CAN_BusObject *CAN_Bus_FindByHandle(CAN_HandleTypeDef *hcan);
 static void CAN_Bus_RxDispatch(CAN_HandleTypeDef *hcan, uint32_t fifo);
+static void CAN_Bus_PumpTxQueue(CAN_BusObject *bus);
+static uint8_t CAN_Bus_ConfigFilter(CAN_BusObject *bus, uint32_t filter_bank, uint32_t fifo,
+                                    uint32_t std_id, uint32_t mask_id);
+static uint8_t CAN_Bus_SendFrame(CAN_BusObject *bus, uint32_t id, uint8_t ext,
+                                 uint8_t *data, uint8_t length);
 
 /* Private functions ----------------------------------------------------------*/
 
@@ -75,8 +81,8 @@ void Driver_CAN1_Init(void)
   HAL_NVIC_SetPriority(CAN1_TX_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(CAN1_TX_IRQn);
 
-  /* 一次完成 登记 -> 全收滤波 -> 启动 -> 开中断 (无需周期占位帧, 传 NULL, 0) */
-  if (CAN_Bus_Init(&can1_bus, &hcan1, "CAN1", NULL, NULL, 0) != 0)
+  /* 一次完成 登记 -> 全收滤波 -> 启动 -> 开中断 */
+  if (CAN_Bus_Init(&can1_bus, &hcan1, "CAN1", NULL) != 0)
   {
     Error_Handler();
   }
@@ -92,21 +98,19 @@ void CAN1_TX_IRQHandler(void)
 
 /**
   * @brief  初始化并接入一条 CAN 总线
-  * @param  bus            总线对象实例, 由调用方静态分配
-  * @param  hcan           底层 HAL 句柄, 需已完成 MX_xxx_Init
-  * @param  name           调试用名字
-  * @param  on_rx          总线级兜底回调, 可为 NULL(收到无订阅的帧只计数)
-  * @param  tx_frames      周期发送帧表, 可为 NULL(不启用周期发送)
-  * @param  tx_frame_count 帧表长度
+  * @param  bus   总线对象实例, 由调用方静态分配
+  * @param  hcan  底层 HAL 句柄, 需已完成 MX_xxx_Init
+  * @param  name  调试用名字
+  * @param  on_rx 总线级兜底回调, 可为 NULL(收到无订阅的帧只计数)
   * @retval 0 成功; 1 参数错误; 2 注册表已满; 3 配置滤波器失败;
   *         4 启动外设失败; 5 使能接收中断失败
   */
 uint8_t CAN_Bus_Init(CAN_BusObject *bus, CAN_HandleTypeDef *hcan, const char *name,
-                     CAN_RxCallback_t on_rx, CAN_TxFrame_t *tx_frames, uint8_t tx_frame_count)
+                     CAN_RxCallback_t on_rx)
 {
   uint8_t i;
 
-  if (bus == NULL || hcan == NULL || (tx_frames == NULL && tx_frame_count != 0U))
+  if (bus == NULL || hcan == NULL)
   {
     return 1;
   }
@@ -115,8 +119,6 @@ uint8_t CAN_Bus_Init(CAN_BusObject *bus, CAN_HandleTypeDef *hcan, const char *na
   bus->name = name;
   bus->hcan = hcan;
   bus->on_rx = on_rx;
-  bus->tx_frames = tx_frames;
-  bus->tx_frame_count = tx_frame_count;
   bus->sub_count = 0;
   bus->stats.rx_count = 0;
   bus->stats.tx_count = 0;
@@ -228,7 +230,7 @@ uint8_t CAN_Bus_Subscribe(CAN_BusObject *bus, uint16_t std_id, CAN_RxCallback_t 
   * @brief  将软件队列中的待发帧推进至硬件可用邮箱
   * @param  bus 总线对象
   */
-void CAN_Bus_PumpTxQueue(CAN_BusObject *bus)
+static void CAN_Bus_PumpTxQueue(CAN_BusObject *bus)
 {
   if (bus == NULL || bus->hcan == NULL)
   {
@@ -282,16 +284,21 @@ void CAN_Bus_ClearTxQueue(CAN_BusObject *bus)
 }
 
 /**
-  * @brief  发送一帧标准数据帧(优先硬件邮箱直发, 邮箱满则入队缓冲)
+  * @brief  发送一帧数据(标准帧/扩展帧共用, 优先硬件邮箱直发, 邮箱满则入队缓冲)
   * @param  bus    总线对象
-  * @param  std_id 标准帧 ID (0x000~0x7FF)
+  * @param  id     帧 ID: ext=0 时取低 11 位作 StdId; ext=1 时取低 29 位作 ExtId
+  * @param  ext    0=标准帧, 1=扩展帧
   * @param  data   数据指针
   * @param  length 长度 (0~8)
   * @retval 0 成功入队或已直发; 1 参数错误; 2 队列满溢丢弃
+  * @note   整个函数处于 PRIMASK 临界区: tx_queue 由任务侧写入、CAN 中断侧
+  *         (邮箱完成回调)读出, 去掉临界区会出现半更新
   */
-uint8_t CAN_Bus_Send(CAN_BusObject *bus, uint16_t std_id, uint8_t *data, uint8_t length)
+static uint8_t CAN_Bus_SendFrame(CAN_BusObject *bus, uint32_t id, uint8_t ext,
+                                 uint8_t *data, uint8_t length)
 {
-  if (bus == NULL || bus->hcan == NULL || data == NULL || std_id > 0x7FFU || length > 8U)
+  if (bus == NULL || bus->hcan == NULL || data == NULL || length > 8U ||
+      (ext == 0U && id > 0x7FFU) || (ext != 0U && id > 0x1FFFFFFFU))
   {
     return 1;
   }
@@ -304,9 +311,9 @@ uint8_t CAN_Bus_Send(CAN_BusObject *bus, uint16_t std_id, uint8_t *data, uint8_t
   {
     CAN_TxHeaderTypeDef tx_header;
     uint32_t tx_mailbox;
-    tx_header.StdId = std_id;
-    tx_header.ExtId = 0;
-    tx_header.IDE   = CAN_ID_STD;
+    tx_header.StdId = (ext == 0U) ? (uint32_t)id : 0U;
+    tx_header.ExtId = (ext == 0U) ? 0U : id;
+    tx_header.IDE   = (ext == 0U) ? CAN_ID_STD : CAN_ID_EXT;
     tx_header.RTR   = CAN_RTR_DATA;
     tx_header.DLC   = length;
 
@@ -329,9 +336,9 @@ uint8_t CAN_Bus_Send(CAN_BusObject *bus, uint16_t std_id, uint8_t *data, uint8_t
   }
 
   CAN_QueueFrame_t *slot = &bus->tx_queue.fifo[bus->tx_queue.head];
-  slot->header.StdId = std_id;
-  slot->header.ExtId = 0;
-  slot->header.IDE   = CAN_ID_STD;
+  slot->header.StdId = (ext == 0U) ? (uint32_t)id : 0U;
+  slot->header.ExtId = (ext == 0U) ? 0U : id;
+  slot->header.IDE   = (ext == 0U) ? CAN_ID_STD : CAN_ID_EXT;
   slot->header.RTR   = CAN_RTR_DATA;
   slot->header.DLC   = length;
   memcpy(slot->data, data, length);
@@ -347,6 +354,19 @@ uint8_t CAN_Bus_Send(CAN_BusObject *bus, uint16_t std_id, uint8_t *data, uint8_t
 }
 
 /**
+  * @brief  发送一帧标准数据帧(优先硬件邮箱直发, 邮箱满则入队缓冲)
+  * @param  bus    总线对象
+  * @param  std_id 标准帧 ID (0x000~0x7FF)
+  * @param  data   数据指针
+  * @param  length 长度 (0~8)
+  * @retval 0 成功入队或已直发; 1 参数错误; 2 队列满溢丢弃
+  */
+uint8_t CAN_Bus_Send(CAN_BusObject *bus, uint16_t std_id, uint8_t *data, uint8_t length)
+{
+  return CAN_Bus_SendFrame(bus, (uint32_t)std_id, 0U, data, length);
+}
+
+/**
   * @brief  发送一帧扩展数据帧(ZDT 步进电机等用, 优先直发, 满则入队)
   * @param  bus    总线对象
   * @param  ext_id 扩展帧 ID (0x00000000~0x1FFFFFFF)
@@ -356,80 +376,7 @@ uint8_t CAN_Bus_Send(CAN_BusObject *bus, uint16_t std_id, uint8_t *data, uint8_t
   */
 uint8_t CAN_Bus_SendExt(CAN_BusObject *bus, uint32_t ext_id, uint8_t *data, uint8_t length)
 {
-  if (bus == NULL || bus->hcan == NULL || data == NULL || ext_id > 0x1FFFFFFFU || length > 8U)
-  {
-    return 1;
-  }
-
-  uint32_t primask = __get_PRIMASK();
-  __disable_irq();
-
-  if (bus->tx_queue.count == 0U && HAL_CAN_GetTxMailboxesFreeLevel(bus->hcan) > 0U)
-  {
-    CAN_TxHeaderTypeDef tx_header;
-    uint32_t tx_mailbox;
-    tx_header.StdId = 0;
-    tx_header.ExtId = ext_id;
-    tx_header.IDE   = CAN_ID_EXT;
-    tx_header.RTR   = CAN_RTR_DATA;
-    tx_header.DLC   = length;
-
-    if (HAL_CAN_AddTxMessage(bus->hcan, &tx_header, data, &tx_mailbox) == HAL_OK)
-    {
-      bus->stats.tx_count++;
-      __set_PRIMASK(primask);
-      return 0;
-    }
-  }
-
-  if (bus->tx_queue.count >= CAN_TX_FIFO_SIZE)
-  {
-    bus->tx_queue.drop_count++;
-    bus->stats.tx_drop++;
-    bus->stats.tx_error++;
-    __set_PRIMASK(primask);
-    return 2;
-  }
-
-  CAN_QueueFrame_t *slot = &bus->tx_queue.fifo[bus->tx_queue.head];
-  slot->header.StdId = 0;
-  slot->header.ExtId = ext_id;
-  slot->header.IDE   = CAN_ID_EXT;
-  slot->header.RTR   = CAN_RTR_DATA;
-  slot->header.DLC   = length;
-  memcpy(slot->data, data, length);
-
-  bus->tx_queue.head = (uint16_t)((bus->tx_queue.head + 1U) % CAN_TX_FIFO_SIZE);
-  bus->tx_queue.count++;
-
-  __set_PRIMASK(primask);
-
-  CAN_Bus_PumpTxQueue(bus);
-  return 0;
-}
-
-/**
-  * @brief  按 ID 获取周期帧的发送缓冲区
-  * @param  bus    总线对象
-  * @param  std_id 帧表中的标准帧 ID
-  * @retval 8 字节缓冲区指针; 该 ID 不在帧表中返回 NULL
-  * @note   业务层写入后, 由 CAN_Bus_Tick 按该帧的 period 自动发出
-  */
-uint8_t *CAN_Bus_GetTxBuffer(CAN_BusObject *bus, uint16_t std_id)
-{
-  if (bus == NULL || bus->tx_frames == NULL)
-  {
-    return NULL;
-  }
-
-  for (uint8_t i = 0; i < bus->tx_frame_count; i++)
-  {
-    if (bus->tx_frames[i].id == std_id)
-    {
-      return bus->tx_frames[i].data;
-    }
-  }
-  return NULL;
+  return CAN_Bus_SendFrame(bus, ext_id, 1U, data, length);
 }
 
 /**
@@ -442,8 +389,8 @@ uint8_t *CAN_Bus_GetTxBuffer(CAN_BusObject *bus, uint16_t std_id)
   * @param  mask_id     屏蔽位: 1=必须匹配, 0=任意; 全 0 即接收所有帧
   * @retval 0 成功; 1 参数错误; 2 HAL 配置失败
   */
-uint8_t CAN_Bus_ConfigFilter(CAN_BusObject *bus, uint32_t filter_bank, uint32_t fifo,
-                             uint32_t std_id, uint32_t mask_id)
+static uint8_t CAN_Bus_ConfigFilter(CAN_BusObject *bus, uint32_t filter_bank, uint32_t fifo,
+                                    uint32_t std_id, uint32_t mask_id)
 {
   CAN_FilterTypeDef filter_structure;
 
@@ -473,31 +420,15 @@ uint8_t CAN_Bus_ConfigFilter(CAN_BusObject *bus, uint32_t filter_bank, uint32_t 
 }
 
 /**
-  * @brief  CAN 周期发送节拍, 由定时器中断按固定周期调用
-  * @note   遍历所有已登记总线的帧表, 到期帧压入发送邮箱;
-  *         业务层写 GetTxBuffer 得到的缓冲即可, 无需关心发送时机
+  * @brief  CAN 发送节拍, 由定时器中断按固定周期调用
+  * @note   周期性兜底推进所有已登记总线的软件发送队列;
+  *         硬件邮箱满时积压的帧由此处补发, 保证中断里不阻塞
   */
 void CAN_Bus_Tick(void)
 {
   for (uint8_t i = 0; i < s_bus_count; i++)
   {
-    CAN_BusObject *bus = s_bus_registry[i];
-
-    /* 周期性兜底推进软件发送队列 */
-    CAN_Bus_PumpTxQueue(bus);
-
-    for (uint8_t f = 0; f < bus->tx_frame_count; f++)
-    {
-      CAN_TxFrame_t *frame = &bus->tx_frames[f];
-      uint8_t period = (frame->period == 0U) ? 1U : frame->period;
-
-      if (++frame->counter < period)
-      {
-        continue;
-      }
-      frame->counter = 0;
-      CAN_Bus_Send(bus, frame->id, frame->data, 8);
-    }
+    CAN_Bus_PumpTxQueue(s_bus_registry[i]);
   }
 }
 
@@ -581,15 +512,24 @@ void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan)
 }
 
 /**
-  * @brief  HAL 库 CAN 发送邮箱 0 传输完成中断回调 (覆盖 HAL 弱定义)
+  * @brief  邮箱腾空后的统一处理: 把软件队列里积压的帧补发出去
+  * @note   三个邮箱完成回调共用; 在 CAN 中断上下文执行
   */
-void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan)
+static void CAN_TxMailboxComplete(CAN_HandleTypeDef *hcan)
 {
   CAN_BusObject *bus = CAN_Bus_FindByHandle(hcan);
   if (bus != NULL)
   {
     CAN_Bus_PumpTxQueue(bus);
   }
+}
+
+/**
+  * @brief  HAL 库 CAN 发送邮箱 0 传输完成中断回调 (覆盖 HAL 弱定义)
+  */
+void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan)
+{
+  CAN_TxMailboxComplete(hcan);
 }
 
 /**
@@ -597,11 +537,7 @@ void HAL_CAN_TxMailbox0CompleteCallback(CAN_HandleTypeDef *hcan)
   */
 void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef *hcan)
 {
-  CAN_BusObject *bus = CAN_Bus_FindByHandle(hcan);
-  if (bus != NULL)
-  {
-    CAN_Bus_PumpTxQueue(bus);
-  }
+  CAN_TxMailboxComplete(hcan);
 }
 
 /**
@@ -609,11 +545,7 @@ void HAL_CAN_TxMailbox1CompleteCallback(CAN_HandleTypeDef *hcan)
   */
 void HAL_CAN_TxMailbox2CompleteCallback(CAN_HandleTypeDef *hcan)
 {
-  CAN_BusObject *bus = CAN_Bus_FindByHandle(hcan);
-  if (bus != NULL)
-  {
-    CAN_Bus_PumpTxQueue(bus);
-  }
+  CAN_TxMailboxComplete(hcan);
 }
 
 /************************ COPYRIGHT(C) USTC-ROBOWALKER **************************/

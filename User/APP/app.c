@@ -35,10 +35,6 @@ typedef struct
     uint16_t   last_error;      /**< 最近发生的错误码 */
 
     uint8_t    sub_step;        /**< 状态内部子步骤序号 */
-
-    /* 传感器检测回调钩子 */
-    App_ForeignDetectHook_fn foreign_hook;
-    App_GraspCheckHook_fn    grasp_hook;
 } AppContext_t;
 
 /* Private variables ---------------------------------------------------------*/
@@ -46,6 +42,19 @@ static AppContext_t s_app;
 
 /* Private function prototypes -----------------------------------------------*/
 static void App_SetState(AppState_e new_state);
+
+/**
+ * @brief  上位机坐标(µm) -> 平台坐标(mm), 量化对齐到 0.1mm 网格
+ * @param  um 上位机下发的 0.001mm 单位坐标
+ * @retval 0.1mm 网格上的 mm 值
+ * @note   逐字沿用原算式: 先按符号做 ±50µm 的圆整(四舍五入到 0.1mm),
+ *         再整数除以 100 后乘 0.1f。改写成 *0.001f 会改变浮点结果,
+ *         进而改变运动目标, 属行为变化 —— 不要"优化"这个表达式。
+ */
+static float App_UmToDeciMm(int32_t um)
+{
+    return (float)((int32_t)(um + (um >= 0 ? 50 : -50)) / 100) * 0.1f;
+}
 
 /* ========================================================================== */
 /*  状态机核心实现                                                             */
@@ -111,8 +120,6 @@ void App_Init(void)
     s_app.estop_latched   = false;
     s_app.last_error      = 0U;
     s_app.sub_step        = 0U;
-    s_app.foreign_hook    = NULL;
-    s_app.grasp_hook      = NULL;
 
     /* 注册上位机命令消费钩子 */
     HostComm_RegisterCmdHook(App_OnHostCommand);
@@ -665,15 +672,14 @@ bool App_OnHostCommand(const HostCmd_t *cmd)
         if (cmd->task_id == 0U)
         {
 #if (APP_DEBUG_PRINT == 1)
-            float jog_x = (float)((int32_t)(cmd->x_um + (cmd->x_um >= 0 ? 50 : -50)) / 100) * 0.1f;
-            float jog_y = (float)((int32_t)(cmd->y_um + (cmd->y_um >= 0 ? 50 : -50)) / 100) * 0.1f;
-            UART_Port_Printf(&uart1_port, "[app] Jog motion passthrough: (X=%.2f, Y=%.2f)\r\n", jog_x, jog_y);
+            UART_Port_Printf(&uart1_port, "[app] Jog motion passthrough: (X=%.2f, Y=%.2f)\r\n",
+                             App_UmToDeciMm(cmd->x_um), App_UmToDeciMm(cmd->y_um));
 #endif
             return false;
         }
 
-        s_app.target_x_mm     = (float)((int32_t)(cmd->x_um + (cmd->x_um >= 0 ? 50 : -50)) / 100) * 0.1f;
-        s_app.target_y_mm     = (float)((int32_t)(cmd->y_um + (cmd->y_um >= 0 ? 50 : -50)) / 100) * 0.1f;
+        s_app.target_x_mm     = App_UmToDeciMm(cmd->x_um);
+        s_app.target_y_mm     = App_UmToDeciMm(cmd->y_um);
         s_app.current_task_id = cmd->task_id;
         s_app.has_task        = true;
         s_app.permit_granted  = false;
@@ -722,41 +728,12 @@ void App_ClearAlarm(void)
 /*  传感器与检测钩子实现                                                       */
 /* ========================================================================== */
 
-void App_RegisterForeignDetectHook(App_ForeignDetectHook_fn hook)
-{
-    s_app.foreign_hook = hook;
-}
-
-void App_RegisterGraspCheckHook(App_GraspCheckHook_fn hook)
-{
-    s_app.grasp_hook = hook;
-}
-
 bool App_DetectForeignObject(void)
 {
 #if (APP_SIMULATE_FOREIGN_OBJ == 1)
     return true; /* 强制模拟检出异物报警 */
 #endif
-
-    if (s_app.foreign_hook != NULL)
-    {
-        static uint8_t s_detect_cnt = 0;
-        if (s_app.foreign_hook())
-        {
-            if (++s_detect_cnt >= 3U)
-            {
-                s_detect_cnt = 3U;
-                return true;
-            }
-        }
-        else
-        {
-            s_detect_cnt = 0U;
-        }
-        return false;
-    }
-
-    /* 硬件默认无异物阻碍 */
+    /* 硬件无异物传感器: 恒判"无异物" */
     return false;
 }
 
@@ -765,25 +742,6 @@ bool App_CheckGripSuccess(void)
 #if (APP_SIMULATE_GRIP_FAIL == 1)
     return false; /* 强制模拟抓取失败分支 */
 #endif
-
-    if (s_app.grasp_hook != NULL)
-    {
-        static uint8_t s_grasp_cnt = 0;
-        if (s_app.grasp_hook())
-        {
-            if (++s_grasp_cnt >= 3U)
-            {
-                s_grasp_cnt = 3U;
-                return true;
-            }
-        }
-        else
-        {
-            s_grasp_cnt = 0U;
-        }
-        return false;
-    }
-
     /* 硬件未接力敏/光电微动时, 闭环动作到位即判定抓取成功 */
     return true;
 }

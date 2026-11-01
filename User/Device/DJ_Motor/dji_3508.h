@@ -24,9 +24,9 @@ extern "C" {
 /* ========================================================================== */
 /*  功能开关                                                                   */
 /* ========================================================================== */
-/* PID / IMPEDANCE 两种控制方法可各自裁剪; 置 0 时对应函数不参与编译 */
+/* PID 控制方法开关; 置 0 时对应函数不参与编译。
+   IMPEDANCE(阻抗)方法本工程从未使用(所有 DJ_Init 均传 PID_METHOD), 已移除 */
 #define DJ_USE_PID        1
-#define DJ_USE_IMPEDANCE  1
 
 /* ========================================================================== */
 /*  配置宏                                                                     */
@@ -56,7 +56,7 @@ typedef enum
 typedef enum
 {
   PID_METHOD = 0,
-  IMPEDANCE_METHOD,
+  IMPEDANCE_METHOD,  /* 阻抗模式: 算法保留在 pid.h, 驱动侧未接线(无 DJ_SetImp* 接口) */
 } DJ_ControllMethod_e;
 
 /* 运行模式 */
@@ -119,10 +119,6 @@ typedef struct
   TDPID_t          PID_Angle;          /* 角度环(TD+PID) */
   PID_Controller_t PID_SpeedOfAngle;   /* 角度环输出 -> 速度环 */
 #endif
-  /* 阻抗方法 */
-#if DJ_USE_IMPEDANCE
-  Impedance_t imp;
-#endif
 } DJ_Motor_t;
 
 /* ========================================================================== */
@@ -166,21 +162,6 @@ void DJ_ClearAngle(DJ_Motor_t *motor);
 void DJ_SetSpeed(DJ_Motor_t *motor, float speed);
 /* 设置电机角度(单位: 度; speed 为速度上限) */
 void DJ_SetAngle(DJ_Motor_t *motor, float angle, float speed);
-/* 设置电机增量角度(单位: 度) */
-void DJ_SetAngleInc(DJ_Motor_t *motor, float angleInc);
-#endif
-
-#if DJ_USE_IMPEDANCE
-/* 阻抗模式速度控制 */
-void DJ_SetImpSpeed(DJ_Motor_t *motor, float kd, float speed, int16_t current);
-/* 阻抗模式角度控制 */
-void DJ_SetImpAngle(DJ_Motor_t *motor, float kp, float kd, float angle, int16_t t);
-/* 阻抗模式增量角度 */
-void DJ_SetImpAngleInc(DJ_Motor_t *motor, float kp, float kd, float angle, int16_t t);
-/* 阻尼模式 */
-void DJ_SetImpDamp(DJ_Motor_t *motor, float kd);
-/* 零力矩模式 */
-void DJ_SetImpZeroTorque(DJ_Motor_t *motor);
 #endif
 
 #ifdef __cplusplus

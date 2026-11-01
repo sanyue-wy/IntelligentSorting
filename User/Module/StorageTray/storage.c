@@ -76,7 +76,8 @@ static uint32_t    s_move_start;   /* 本次旋转下发时刻 */
 /*  私有函数                                                                   */
 /* ========================================================================== */
 
-/* 角度 -> 等价角, 落在 [0, 360) */
+#if (STORAGE_MULTITURN_ENABLE == 0)
+/* 角度 -> 等价角, 落在 [0, 360) —— 仅"不绕圈"模式(每格只走一个点)用 */
 static float Storage_Norm0To360(float a)
 {
   float r = a;
@@ -90,6 +91,7 @@ static float Storage_Norm0To360(float a)
   }
   return r;
 }
+#endif
 
 static float Storage_AbsF(float v)
 {
@@ -488,16 +490,4 @@ float Storage_SlotToAngle(uint8_t slot)
   }
   return STORAGE_ZERO_OFFSET_DEG +
          STORAGE_DIR_SIGN * (float)slot * STORAGE_SLOT_STEP;
-}
-
-uint8_t Storage_AngleToSlot(float angle)
-{
-  float rel = Storage_Norm0To360(STORAGE_DIR_SIGN * (angle - STORAGE_ZERO_OFFSET_DEG));
-  uint8_t slot = (uint8_t)((rel / STORAGE_SLOT_STEP) + 0.5f);
-
-  if (slot >= STORAGE_SLOT_NUM)
-  {
-    slot = 0U; /* 最后一格跨 360° 边界回绕 */
-  }
-  return slot;
 }

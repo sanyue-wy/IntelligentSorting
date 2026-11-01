@@ -96,9 +96,6 @@ void Driver_TIM7_Init(void);
 uint8_t  TIM_Timer_Init(TIM_TimerObject *timer, TIM_HandleTypeDef *htim, const char *name,
                         uint32_t period_us, TIM_TimerCallback_t on_tick);
 uint8_t  TIM_Timer_Subscribe(TIM_TimerObject *timer, TIM_TimerService_t fn, uint16_t period_ticks);
-uint8_t  TIM_Timer_Unsubscribe(TIM_TimerObject *timer, TIM_TimerService_t fn);
-uint8_t  TIM_Timer_Start(TIM_TimerObject *timer);
-uint8_t  TIM_Timer_Stop(TIM_TimerObject *timer);
 uint32_t TIM_Timer_GetIrqCount(TIM_TimerObject *timer);
 
 /* 时基计算工具(供 drv_pwm 等共用, 与具体主频解耦) */

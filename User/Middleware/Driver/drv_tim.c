@@ -25,7 +25,7 @@
   *    168 分频抄自 168MHz 时钟树, 在当前 72MHz 主频下节拍根本不是 1ms。
   *    Init 按 period_us 与运行时实测的定时器时钟重算, 换板卡/换时钟/换定时器
   *    都不需要动驱动 —— 这就是可迁移性的核心;
-  * 3. 节拍服务订阅表 + 分频(仿 CAN_TxFrame_t 的 period/counter 方案),
+  * 3. 节拍服务订阅表 + 分频(period_ticks/counter 方案),
   *    业务侧只需要 void(void) 函数即可挂入, 与具体定时器解耦;
   * 4. 静态对象 + 固定容量注册表, 且"先登记、后开中断",
   *    保证中断触发时对象必然已就绪。
@@ -244,58 +244,6 @@ uint8_t TIM_Timer_Subscribe(TIM_TimerObject *timer, TIM_TimerService_t fn, uint1
   timer->subs[empty_slot].period = period_ticks;
   timer->subs[empty_slot].counter = 0;
   return 0;
-}
-
-/**
-  * @brief  注销一个节拍服务
-  * @param  timer 定时器对象
-  * @param  fn    之前订阅的服务函数
-  * @retval 0 成功(未订阅也视为成功); 1 参数错误
-  * @note   槽位释放后可被后续 Subscribe 复用
-  */
-uint8_t TIM_Timer_Unsubscribe(TIM_TimerObject *timer, TIM_TimerService_t fn)
-{
-  if (timer == NULL || fn == NULL)
-  {
-    return 1;
-  }
-
-  for (uint8_t i = 0; i < timer->sub_count; i++)
-  {
-    if (timer->subs[i].fn == fn)
-    {
-      timer->subs[i].fn = NULL;
-      return 0;
-    }
-  }
-  return 0;
-}
-
-/**
-  * @brief  停止定时器并关闭更新中断
-  * @retval 0 成功; 1 参数错误; 2 HAL 失败
-  */
-uint8_t TIM_Timer_Stop(TIM_TimerObject *timer)
-{
-  if (timer == NULL || timer->htim == NULL)
-  {
-    return 1;
-  }
-  return (HAL_TIM_Base_Stop_IT(timer->htim) == HAL_OK) ? 0 : 2;
-}
-
-/**
-  * @brief  重新启动定时器(清挂起标志后开更新中断)
-  * @retval 0 成功; 1 参数错误; 2 HAL 失败
-  */
-uint8_t TIM_Timer_Start(TIM_TimerObject *timer)
-{
-  if (timer == NULL || timer->htim == NULL)
-  {
-    return 1;
-  }
-  __HAL_TIM_CLEAR_FLAG(timer->htim, TIM_FLAG_UPDATE);
-  return (HAL_TIM_Base_Start_IT(timer->htim) == HAL_OK) ? 0 : 2;
 }
 
 /**

@@ -80,11 +80,13 @@ uint32_t Servo_GetHwChannel(ServoChannel_e ch)
 }
 
 /**
-  * @brief  ±135° 舵机角度控制
-  * @param  channel 逻辑通道 SERVO_CH_1/2/3 或底层 TIM_CHANNEL_x
-  * @param  angle   角度, -135 ~ +135 度(超限自动钳位)
+  * @brief  0~range 舵机角度控制的公共实现(180°/270° 两种口径共用)
+  * @param  channel   逻辑通道 SERVO_CH_1/2/3 或底层 TIM_CHANNEL_x
+  * @param  angle     角度, 0 ~ range_deg 度(超限自动钳位, 负值钳到 0)
+  * @param  range_deg 该舵机的行程上限(度)
+  * @note   线性映射 0°→500µs, range/2→1500µs, range→2500µs, 全程按有符号运算
   */
-void Servo_SetAngle_135(uint32_t channel, int16_t angle)
+static void Servo_SetAngleRange(uint32_t channel, int16_t angle, int16_t range_deg)
 {
   int32_t offset;
   uint32_t pulse_us;
@@ -96,13 +98,12 @@ void Servo_SetAngle_135(uint32_t channel, int16_t angle)
     return;
   }
 
-  /* 限制角度范围 -135 ~ +135 */
-  if (angle >  SERVO_ANGLE_MAX) angle =  SERVO_ANGLE_MAX;
-  if (angle < -SERVO_ANGLE_MAX) angle = -SERVO_ANGLE_MAX;
+  /* 限制角度范围 0 ~ range_deg */
+  if (angle > range_deg) angle = range_deg;
+  if (angle < 0)         angle = 0;
 
-  /* 线性映射: -135°(500µs) ~ 0°(1500µs) ~ +135°(2500µs), 全程按有符号运算 */
-  offset   = (int32_t)angle * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_CENTER_US) / SERVO_ANGLE_MAX;
-  pulse_us = (uint32_t)((int32_t)SERVO_CENTER_US + offset);
+  offset   = (int32_t)angle * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US) / range_deg;
+  pulse_us = (uint32_t)((int32_t)SERVO_MIN_US + offset);
 
   PWM_Channel_SetPulse(&s_servo_ch[idx], pulse_us);
 }
@@ -115,25 +116,7 @@ void Servo_SetAngle_135(uint32_t channel, int16_t angle)
   */
 void Servo_SetAngle_180(uint32_t channel, int16_t angle)
 {
-  int32_t offset;
-  uint32_t pulse_us;
-  uint8_t idx = Servo_ChannelToIndex(channel);
-
-  /* 非法通道直接返回 */
-  if (idx >= 3U)
-  {
-    return;
-  }
-
-  /* 限制角度范围 0 ~ 180 */
-  if (angle > SERVO_ANGLE_180_MAX) angle = SERVO_ANGLE_180_MAX;
-  if (angle < 0)                   angle = 0;
-
-  /* 线性映射: 0°(500µs) ~ 90°(1500µs) ~ 180°(2500µs), 全程按有符号运算 */
-  offset   = (int32_t)angle * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US) / SERVO_ANGLE_180_MAX;
-  pulse_us = (uint32_t)((int32_t)SERVO_MIN_US + offset);
-
-  PWM_Channel_SetPulse(&s_servo_ch[idx], pulse_us);
+  Servo_SetAngleRange(channel, angle, SERVO_ANGLE_180_MAX);
 }
 
 /**
@@ -144,23 +127,5 @@ void Servo_SetAngle_180(uint32_t channel, int16_t angle)
   */
 void Servo_SetAngle_270(uint32_t channel, int16_t angle)
 {
-  int32_t offset;
-  uint32_t pulse_us;
-  uint8_t idx = Servo_ChannelToIndex(channel);
-
-  /* 非法通道直接返回 */
-  if (idx >= 3U)
-  {
-    return;
-  }
-
-  /* 限制角度范围 0 ~ 270 */
-  if (angle > SERVO_ANGLE_270_MAX) angle = SERVO_ANGLE_270_MAX;
-  if (angle < 0)                    angle = 0;
-
-  /* 线性映射: 0°(500µs) ~ 135°(1500µs) ~ 270°(2500µs), 全程按有符号运算 */
-  offset   = (int32_t)angle * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US) / SERVO_ANGLE_270_MAX;
-  pulse_us = (uint32_t)((int32_t)SERVO_MIN_US + offset);
-
-  PWM_Channel_SetPulse(&s_servo_ch[idx], pulse_us);
+  Servo_SetAngleRange(channel, angle, SERVO_ANGLE_270_MAX);
 }

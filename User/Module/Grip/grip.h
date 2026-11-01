@@ -46,17 +46,14 @@ extern "C" {
 /* ========================================================================== */
 
 /* Z 轴升降: 0~180° 舵机 (TIM1_CH1 / PE9), 角度越大越靠下(远离 XY 行程) */
-#define GRIP_Z_MIN_DEG    0U     /* 行程下限 (0°) */
-#define GRIP_Z_MAX_DEG    180U   /* 行程上限 (180°) */
+#define GRIP_Z_MAX_DEG    180U   /* 行程上限 (180°, 下限 0°) */
 #define GRIP_Z_UP_DEG     0U     /* 抬起位: 不挡 XY 运动 (0°) */
 #define GRIP_Z_DOWN_DEG   180U   /* 取件位: 降到工作料位 (180°) */
 #define GRIP_Z_SAFE_DEG   GRIP_Z_UP_DEG /* 上电安全位(同抬起位 0°) */
 
 /* 夹爪开合: 0~270° 舵机 (TIM1_CH2 / PE11), 两种状态: 闭合 0°, 张开 270° */
-#define GRIP_JAW_MIN_DEG     0U   /* 行程下限 (0°) */
-#define GRIP_JAW_MAX_DEG     270U /* 行程上限 (270°) */
 #define GRIP_JAW_CLOSE_DEG   0U   /* 闭合角 (0°) */
-#define GRIP_JAW_OPEN_DEG    270U /* 张开角 (270°) */
+#define GRIP_JAW_OPEN_DEG    270U /* 张开角 (270°, 即行程上限) */
 
 /* 力度下限对应的闭合行程比例(两种固定状态下保持 0 供兼容) */
 #define GRIP_JAW_FORCE_FLOOR 0.0f

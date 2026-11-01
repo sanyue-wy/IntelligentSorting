@@ -20,7 +20,7 @@
  *
  *          注意: 上电原点 = 上电瞬间盘的实际姿态, 掉电后不保留。若需要跨上电
  *          的绝对槽位对应关系, 必须外加机械基准(限位开关/磁编码器回零) —— 本
- *          模块提供 Storage_SetReference()/Storage_GetReference() 供回零逻辑
+ *          模块提供 Storage_SetReference() 供回零逻辑
  *          把"物理基准"重定义为 0° 并同步槽位。
  *
  *          使用约定:
@@ -219,11 +219,6 @@ float Storage_GetAngleError(void);
   * @note   angle = ZERO_OFFSET + DIR_SIGN × slot × 60
   */
 float Storage_SlotToAngle(uint8_t slot);
-
-/**
-  * @brief  电机角度 -> 最近的槽位(用于上位机核对/回读)
-  */
-uint8_t Storage_AngleToSlot(float angle);
 
 #ifdef __cplusplus
 }

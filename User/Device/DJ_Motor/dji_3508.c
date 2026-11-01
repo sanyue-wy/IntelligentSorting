@@ -31,7 +31,6 @@ enum CAN_Motor_ID
   DJ_M8_ID = 0x208,
 };
 
-volatile static uint8_t motorCount;            /* 电机数量 */
 static DJ_Motor_t *Motors[8];                  /* 电机参数结构体指针数组, 索引 = Motor_ID - 1 */
 
 DJ_Motor_t DJ_Motor3508[3];
@@ -188,16 +187,8 @@ void DJ_Init(DJ_Motor_t *motor, uint8_t Motor_ID, DJ_MotorType_e Motor_Type, DJ_
   }
 #endif
 
-#if DJ_USE_IMPEDANCE
-  if (method == IMPEDANCE_METHOD)
-  {
-    motor->dec = (Motor_Type == M2006) ? M2006_DEC : M3508_DEC;
-  }
-#endif
-
   motor->method       = (uint8_t)method;
   motor->initialized  = 1;
-  motorCount++;
   motor->ID           = (uint16_t)(DJ_L_ID + Motor_ID);
   motor->setCurrent   = 0;
   motor->offset_angle = 0;
@@ -260,17 +251,6 @@ void DJ_MotorRun(void)
         PID_Calculate(&Motors[i]->PID_Speed, (float)Motors[i]->speed, Motors[i]->setSpeed);
         Motors[i]->setCurrent = (int16_t)Motors[i]->PID_Speed.Output;
       }
-    }
-#endif
-
-#if DJ_USE_IMPEDANCE
-    if (Motors[i]->method == IMPEDANCE_METHOD)
-    {
-      Motors[i]->imp.dp = (float)(Motors[i]->setAngle - Motors[i]->total_angle);
-      Motors[i]->imp.dv = (float)(Motors[i]->setSpeed - Motors[i]->speed);
-      Impedance_Calc(&Motors[i]->imp);
-      LIMIT_MIN_MAX(Motors[i]->imp.out, (float)MIN_CURRENT, (float)MAX_CURRENT);
-      Motors[i]->setCurrent = (int16_t)Motors[i]->imp.out;
     }
 #endif
   }
@@ -347,63 +327,4 @@ void DJ_SetAngle(DJ_Motor_t *motor, float angle, float speed)
   motor->PID_Angle.max_out = speed;
   motor->mode         = ANGLE_MODE;
 }
-
-/* 设置电机增量角度(单位: 度), 设置一次即可 */
-void DJ_SetAngleInc(DJ_Motor_t *motor, float angleInc)
-{
-  motor->setAngle = motor->total_angle + angleInc;
-  motor->mode     = ANGLEINC_MODE;
-}
 #endif /* DJ_USE_PID */
-
-#if DJ_USE_IMPEDANCE
-/* 阻抗模式速度控制 */
-void DJ_SetImpSpeed(DJ_Motor_t *motor, float kd, float speed, int16_t current)
-{
-  motor->imp.Kp = 0;
-  motor->imp.Kd = kd;
-  motor->imp.t  = (float)current; /* 前馈电流进 imp.t; 写 setCurrent 会被 DJ_MotorRun 每拍覆盖 */
-  motor->setAngle = 0;
-  motor->setSpeed = speed;
-}
-
-/* 阻抗模式角度控制 */
-void DJ_SetImpAngle(DJ_Motor_t *motor, float kp, float kd, float angle, int16_t t)
-{
-  motor->imp.Kp = kp;
-  motor->imp.Kd = kd;
-  motor->imp.t = t;
-  motor->setAngle = angle;
-  motor->setSpeed = 0;
-}
-
-/* 阻抗模式增量角度 */
-void DJ_SetImpAngleInc(DJ_Motor_t *motor, float kp, float kd, float angle, int16_t t)
-{
-  motor->imp.Kp = kp;
-  motor->imp.Kd = kd;
-  motor->imp.t = t;
-  motor->setAngle = motor->total_angle + angle;
-  motor->setSpeed = 0;
-}
-
-/* 设置阻尼模式 */
-void DJ_SetImpDamp(DJ_Motor_t *motor, float kd)
-{
-  motor->imp.Kp = 0;
-  motor->imp.Kd = kd;
-  motor->imp.t = 0;
-  motor->setAngle = 0;
-  motor->setSpeed = 0;
-}
-
-/* 设置零力矩模式 */
-void DJ_SetImpZeroTorque(DJ_Motor_t *motor)
-{
-  motor->imp.Kp = 0;
-  motor->imp.Kd = 0;
-  motor->imp.t = 0; /* 零力矩即输出 0(原 150 会恒定输出非零电流, 与阻尼模式 DJ_SetImpDamp 的 t=0 相悖) */
-  motor->setAngle = 0;
-  motor->setSpeed = 0;
-}
-#endif /* DJ_USE_IMPEDANCE */
