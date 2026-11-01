@@ -106,8 +106,10 @@ extern "C" {
 /**
  * @brief 等待整机上位机许可信号的最大时限 (ms)
  *        设为 0 表示无限等待 (直到上位机下发许可或下发取消/急停指令)
+ *        匹配上位机 12s 超时: 设为 10000ms (10s), 预留 2s 裕量以保证在上位机
+ *        无响应超时前, 固件先触发超时并主动上报 HOST_ERR_TIMEOUT
  */
-#define APP_TIMEOUT_PERMIT_MS       15000U
+#define APP_TIMEOUT_PERMIT_MS       10000U
 
 /**
  * @brief XY 平台运动超时时限 (ms): 超过此时间仍未到达目标位置则判定运动异常
@@ -118,6 +120,11 @@ extern "C" {
  * @brief 夹爪下潜/抬起/开合单步动作超时时限 (ms)
  */
 #define APP_TIMEOUT_GRIP_MS         2000U
+
+/**
+ * @brief 抓取失败善后待命超时时限 (ms): 超过此时间仍未收到上位机重试指令则回退至 IDLE
+ */
+#define APP_TIMEOUT_RETRY_MS        60000U
 
 /**
  * @brief 主状态机轮询节拍 (ms): 建议 5ms, 兼顾任务响应性与 FreeRTOS 任务调度开销

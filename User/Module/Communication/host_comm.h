@@ -363,6 +363,11 @@ void HostComm_ReportFail(uint8_t stage, uint16_t err);
   */
 void HostComm_ReportAbort(uint8_t stage);
 
+/**
+  * @brief  业务层通知: 到达取件位 (置 HOST_RES_PICK 标志并立即补发一帧)
+  */
+void HostComm_ReportPickReached(void);
+
 /* ========================================================================== */
 /*  上位机通用封包/解包便捷工具函数 (可在 STM32 或上位机 C/C++ 程序中直接复用)   */
 /* ========================================================================== */

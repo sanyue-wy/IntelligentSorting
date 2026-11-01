@@ -117,8 +117,9 @@ static uint8_t s_inited;
 static uint8_t s_first_move; /* 首次运动: 先显式使能电机, 防 QPos 流抢在使能前 */
 
 /* ---- RX 组帧(仅 USB 中断上下文访问) ---- */
-#define H_RX_IDLE 0U /* 未同步: 等连续 AA AA 才进 BODY(SOF 实为 AA 55, 双AA判据) */
-#define H_RX_BODY 1U /* 收帧中 */
+#define H_RX_IDLE 0U /* 等待 SOF0 (0xAA) */
+#define H_RX_SOF1 1U /* 已收到 SOF0, 等待 SOF1 (0x55) */
+#define H_RX_BODY 2U /* 收帧中 [2..31] */
 static uint8_t s_rx_state;
 static uint8_t s_rx_frame[HOST_FRAME_LEN];
 static uint8_t s_rx_idx;
@@ -1091,7 +1092,7 @@ void HostComm_Poll(void)
     task = s_job_task;
 
     uint8_t uf = 0U;
-    if (s_res_new)                    { uf |= HOST_UF_TASK_DONE; } /* 结果事件优先 */
+    if (s_res_new && (s_res_flags & HOST_RES_DONE)) { uf |= HOST_UF_TASK_DONE; }                 /* 结果事件优先 */
     if (s_res_valid)                  { uf |= HOST_UF_RESULT; }
     if (s_estop)                      { uf |= HOST_UF_ESTOP; }
     if (error != 0U)                  { uf |= HOST_UF_ALARM; }
@@ -1185,15 +1186,30 @@ static void HostComm_OnRx(uint8_t *buf, uint16_t len)
 
     if (s_rx_state == H_RX_IDLE)
     {
-      /* 同步: 连续 AA AA 才进 BODY —— 单 AA 后跟垃圾(如串口助手追加的
-         CR/LF)不会破坏同步, 下一字节不是 AA 则继续丢弃 */
-      if (byte != HOST_SOF0)
+      if (byte == HOST_SOF0)
       {
-        continue;
+        s_rx_frame[0] = byte;
+        s_rx_state = H_RX_SOF1;
       }
-      s_rx_frame[0] = byte;
-      s_rx_idx = 1U;
-      s_rx_state = H_RX_BODY;
+    }
+    else if (s_rx_state == H_RX_SOF1)
+    {
+      if (byte == HOST_SOF1)
+      {
+        s_rx_frame[1] = byte;
+        s_rx_idx = 2U;
+        s_rx_state = H_RX_BODY;
+      }
+      else if (byte == HOST_SOF0)
+      {
+        /* 连续 AA: 当前 byte 作为新 SOF0, 保持等 SOF1 */
+        s_rx_frame[0] = byte;
+      }
+      else
+      {
+        /* 既非 0x55 也非 0xAA, 失步回到 IDLE */
+        s_rx_state = H_RX_IDLE;
+      }
     }
     else /* H_RX_BODY */
     {
@@ -1218,6 +1234,13 @@ static void HostComm_OnFrame(const uint8_t *f)
 {
   uint16_t seq;
   HostCmd_t cmd;
+
+  /* 0) 帧头 (双保险: 过滤非 0xAA 0x55 伪帧, 不置 PROTO 错以防误锁) */
+  if (f[0] != HOST_SOF0 || f[1] != HOST_SOF1)
+  {
+    s_stats.rx_unknown++;
+    return;
+  }
 
   /* 1) 版本 */
   if (f[2] != HOST_VER)
@@ -1319,6 +1342,13 @@ void HostComm_ReportAbort(uint8_t stage)
   HostRes_EmitAbort(stage);
 }
 
+void HostComm_ReportPickReached(void)
+{
+  s_res_flags |= HOST_RES_PICK;  /* 0x04 */
+  s_res_valid = 1U;
+  s_res_new   = 1U;   /* 立即补发一帧，上位机马上看到 */
+}
+
 /* ========================================================================== */
 /*  上位机通用封包/解包便捷工具实现                                            */
 /* ========================================================================== */
@@ -1344,6 +1374,10 @@ void HostComm_PackCmd(uint8_t out_frame[HOST_FRAME_LEN], const HostCmd_t *cmd)
 
   out_frame[19] = cmd->grip_cmd;
   H_PutU16(&out_frame[20], cmd->timeout_ms);
+  out_frame[22] = cmd->z_cmd;
+  out_frame[23] = cmd->tray_cmd;
+  out_frame[24] = cmd->storage_cmd;
+  out_frame[25] = cmd->storage_param;
 }
 
 bool HostComm_UnpackStatus(const uint8_t in_frame[HOST_FRAME_LEN], HostStatus_t *out_status)

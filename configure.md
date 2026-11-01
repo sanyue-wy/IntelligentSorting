@@ -22,7 +22,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **XY 双轴运动平台** | 2× 张大头闭环步进 (ZDT X42/Y42) | CAN1 (PD0/PD1), 地址 1 & 2 | 平面 2 自由度 (CoreXY 联动) | **X: 0 ~ 143.0 mm<br>Y: 0 ~ 195.0 mm** | 原点 (0,0), 放置区 (0,40) |
 | **夹爪 Z 轴升降** | 模拟伺服舵机 (0~180°) | **TIM1_CH1 (PE9, 50Hz PWM)** | 单自由度垂直升降 | **0° ~ 180°** | 抬起安全位 0°, 下潜抓取位 180° |
-| **夹爪开合夹持** | 模拟伺服舵机 (0~270°) | **TIM1_CH2 (PE11, 50Hz PWM)** | 单自由度开合夹爪 | **0° ~ 270°** | 完全张开 10°, 闭合抓取 200° (最大270°) |
+| **夹爪开合夹持** | 模拟伺服舵机 (0~270°) | **TIM1_CH2 (PE11, 50Hz PWM)** | 单自由度开合夹爪 | **0° ~ 270°** | 完全张开 270°, 闭合抓取 0° (0~270°) |
 | **旋转托盘** | 模拟伺服舵机 (0~270°) | **TIM1_CH3 (PE13, 50Hz PWM)** | 单自由度水平旋转 | **0° ~ 270°** | 复位原点 0°, 自检测试角 0° |
 | **旋转储物盘** | 大疆 DJI M3508 + 19:1 减速箱 | CAN1 (0x200 电流 / 0x201 反馈) | 360° 无限旋转 (6 分区) | 6 槽位 (每格 60°) | 槽位 0~5 对应 0°, 60°, 120°, 180°, 240°, 300° |
 
@@ -45,10 +45,9 @@ XY 轴采用 CoreXY 传动拓扑，皮带轮由两个闭环步进电机驱动：
 
 | 配置宏定义名称 | 默认硬编码值 | 物理含义与工程单位 | 所在代码文件 | 行号参考 |
 | :--- | :--- | :--- | :--- | :--- |
-| `MS_XY_RESOLUTION_MM` | `0.1f` | XY 笛卡尔坐标分辨率网格 (mm) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L56 |
-| `MS_XY_ARRIVE_TOLERANCE_MM`| `0.1f` | 物理实际到位判定容差 (mm) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L57 |
-| `MS_XY_PULSES_PER_RES_UNIT`| `8U` | 0.1mm 分辨率对应的微步脉冲数 | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L59 |
-| `MS_XY_ROTATION_MM` | `40.0f` | 电机转一圈皮带前进距离 (mm) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L65 |
+| `MS_XY_RESOLUTION_MM` | `0.1f` | XY 笛卡尔坐标分辨率网格 (mm) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L55 |
+| `MS_XY_ARRIVE_TOLERANCE_MM`| `0.1f` | 物理实际到位判定容差 (mm) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L56 |
+| `MS_XY_ROTATION_MM` | `40.0f` | 电机转一圈皮带前进距离 (mm) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L62 |
 | `MS_XY_FULL_STEPS` | `200U` | 1.8° 步进电机整步数 (steps) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L66 |
 | `MS_XY_MICROSTEP` | `16U` | ZDT 步进驱动器硬件微步细分数 | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L67 |
 | `MS_XY_MAX_VEL` | `300.0f` | XY 轴最大插补进给速度 (mm/s) | `User/Module/Motion_SYS_XY/motion_sys_XY.h` | 约 L45 |
@@ -82,12 +81,11 @@ XY 轴采用 CoreXY 传动拓扑，皮带轮由两个闭环步进电机驱动：
 | 配置宏定义名称 | 默认硬编码值 | 物理含义与工程单位 | 所在代码文件 | 行号参考 |
 | :--- | :--- | :--- | :--- | :--- |
 | `GRIP_Z_SERVO_CH` | `SERVO_CH_1` | Z 轴升降舵机绑定的定时器通道 (TIM1_CH1 / PE9) | `User/Module/Grip/grip.h` | 约 L41 |
-| `GRIP_Z_MIN_DEG` | `0U` | Z 轴舵机行程下限 (度) | `User/Module/Grip/grip.h` | 约 L48 |
 | `GRIP_Z_MAX_DEG` | `180U` | Z 轴舵机行程上限 (度, 0~180°) | `User/Module/Grip/grip.h` | 约 L49 |
 | `GRIP_Z_UP_DEG` | `0U` | Z 轴安全抬起角度 (度) | `User/Module/Grip/grip.h` | 约 L50 |
 | `GRIP_Z_DOWN_DEG` | `180U` | Z 轴工作下潜抓取角度 (度) | `User/Module/Grip/grip.h` | 约 L51 |
 | `GRIP_Z_MOVE_MS` | `700U` | Z 轴升降单程动作估算耗时 (ms) | `User/Module/Grip/grip.h` | 约 L64 |
-| `APP_TIMEOUT_GRIP_MS` | `2000U` | 夹爪单步升降动作超时保护时限 (ms) | `User/APP/app.h` | 约 L130 |
+| `APP_TIMEOUT_GRIP_MS` | `2000U` | 夹爪单步升降动作超时保护时限 (ms) | `User/APP/app.h` | 约 L120 |
 
 ---
 
@@ -95,21 +93,19 @@ XY 轴采用 CoreXY 传动拓扑，皮带轮由两个闭环步进电机驱动：
 
 ### 4.1 机构工作状态
 - **硬件通道**：`TIM1_CH2` (PE11), 驱动采用 `0° ~ 270°` 舵机。
-- **初始状态**：上电时初始化为张开态 `10°`（`GRIP_JAW_OPEN_DEG`）。
-- **闭合抓取状态**：夹爪舵机闭合，全闭角设定为 `200°`（`GRIP_JAW_CLOSE_DEG`），闭合角度根据力度百分比（0~100%）在线插值计算：
+- **初始状态**：上电时初始化为张开态 `270°`（`GRIP_JAW_OPEN_DEG`）。
+- **闭合抓取状态**：夹爪舵机闭合，全闭角设定为 `0°`（`GRIP_JAW_CLOSE_DEG`），闭合角度根据力度百分比（0~100%）在线插值计算：
   $$\text{Target Angle} = \text{GRIP\_JAW\_OPEN\_DEG} + (\text{GRIP\_JAW\_CLOSE\_DEG} - \text{GRIP\_JAW\_OPEN\_DEG}) \times [ \text{FLOOR} + (1 - \text{FLOOR}) \times \frac{\text{Force}}{100} ]$$
-- 默认力度 100% 对应闭合到 200°。
+- 默认力度 100% 对应闭合到 0°（最大行程 270°）。
 
 ### 4.2 硬编码数据与配置位置
 
 | 配置宏定义名称 | 默认硬编码值 | 物理含义与工程单位 | 所在代码文件 | 行号参考 |
 | :--- | :--- | :--- | :--- | :--- |
 | `GRIP_JAW_SERVO_CH` | `SERVO_CH_2` | 夹爪开合舵机绑定的定时器通道 (TIM1_CH2 / PE11)| `User/Module/Grip/grip.h` | 约 L42 |
-| `GRIP_JAW_MIN_DEG` | `0U` | 夹爪开合舵机行程下限 (度) | `User/Module/Grip/grip.h` | 约 L53 |
-| `GRIP_JAW_MAX_DEG` | `270U` | 夹爪开合舵机行程上限 (度, 0~270°) | `User/Module/Grip/grip.h` | 约 L54 |
-| `GRIP_JAW_OPEN_DEG` | `10U` | 夹爪张开角度 (度) | `User/Module/Grip/grip.h` | 约 L55 |
-| `GRIP_JAW_CLOSE_DEG`| `200U` | 夹爪全闭基准角度 (度) | `User/Module/Grip/grip.h` | 约 L56 |
-| `GRIP_JAW_FORCE_FLOOR`| `0.30f` | 0% 力度保底行程比例 (防堵转) | `User/Module/Grip/grip.h` | 约 L58 |
+| `GRIP_JAW_CLOSE_DEG`| `0U` | 夹爪全闭基准角度 (度) | `User/Module/Grip/grip.h` | 约 L55 |
+| `GRIP_JAW_OPEN_DEG` | `270U` | 夹爪完全张开角度 (度) | `User/Module/Grip/grip.h` | 约 L56 |
+| `GRIP_JAW_FORCE_FLOOR`| `0.0f` | 0% 力度保底行程比例 (防堵转) | `User/Module/Grip/grip.h` | 约 L59 |
 | `GRIP_JAW_MOVE_MS` | `600U` | 夹爪开合单程动作估算耗时 (ms) | `User/Module/Grip/grip.h` | 约 L65 |
 | `APP_GRIP_FORCE_PCT` | `100U` | 业务层抓取时的夹持力度百分比 (0~100) | `User/APP/app.h` | 约 L95 |
 | `HOST_GRIP_FORCE` | `100U` | 上位机通信协议默认夹持力度百分比 | `User/Module/Communication/host_comm.h` | 约 L84 |
@@ -182,8 +178,8 @@ XY 轴采用 CoreXY 传动拓扑，皮带轮由两个闭环步进电机驱动：
 
 ```
 上电自检 (APP_STATE_INIT)
-  ├─ 托盘归位: 转至 APP_TRAY_HOME_DEG (0°)
-  ├─ 夹爪归位: Z 轴抬起至 GRIP_Z_SAFE_DEG (0°), 爪部张开至 GRIP_JAW_OPEN_DEG (10°)
+  ├─ 托盘归位: 转至 TRAY_HOME_DEG (0°)
+  ├─ 夹爪归位: Z 轴抬起至 GRIP_Z_SAFE_DEG (0°), 爪部张开至 GRIP_JAW_OPEN_DEG (270°)
   └─ XY 轴归位: 建立原点 (APP_HOME_X_MM=0, APP_HOME_Y_MM=0)
        ↓
 待机就绪 (APP_STATE_IDLE) ── 接收上位机坐标任务 (target_x, target_y) [X: 0~143mm, Y: 0~195mm]
@@ -196,7 +192,7 @@ XY 轴采用 CoreXY 传动拓扑，皮带轮由两个闭环步进电机驱动：
        ↓
 夹爪下潜 (APP_STATE_GRIP_DOWN) ── Z 轴下潜至 GRIP_Z_DOWN_DEG (180°)
        ↓
-夹爪闭合抓取 (APP_STATE_GRIP_CLOSE) ── 闭合至目标力度 APP_GRIP_FORCE_PCT (100% -> 200°)
+夹爪闭合抓取 (APP_STATE_GRIP_CLOSE) ── 闭合至目标力度 APP_GRIP_FORCE_PCT (100% -> 0°)
        ↓
 抓取校验 (APP_STATE_GRIP_CHECK) ── 成功进入抬升, 失败进入善后 (APP_STATE_GRIP_FAIL)
        ↓
@@ -206,7 +202,7 @@ XY 轴采用 CoreXY 传动拓扑，皮带轮由两个闭环步进电机驱动：
   ├─ XY 运动至放置区: (APP_PLACE_X_MM=0.0, APP_PLACE_Y_MM=40.0)
   └─ 速度: APP_FEED_RATE_MM_S (100 mm/s)
        ↓
-放置区释放 (APP_STATE_RELEASE) ── 夹爪张开至 GRIP_JAW_OPEN_DEG (10°)
+放置区释放 (APP_STATE_RELEASE) ── 夹爪张开至 GRIP_JAW_OPEN_DEG (270°)
        ↓
 归位返回待机位 (APP_STATE_RETURN_HOME)
   ├─ XY 轴运动至原点: (APP_HOME_X_MM=0.0, APP_HOME_Y_MM=0.0)
@@ -240,10 +236,9 @@ XY 轴采用 CoreXY 传动拓扑，皮带轮由两个闭环步进电机驱动：
 ### 8.4 储物盘转向与减速比标定
 1. 打开 `User/Module/StorageTray/storage.h`；
 2. 若实机装配发现槽位 1 旋转方向反向：将 `STORAGE_DIR_SIGN` 从 `(+1.0f)` 修改为 `(-1.0f)`。
-   该常量同时作用于 `Storage_RotateBySlot` 与 `Storage_RotateToSlot` 两条路径
-   （另见 `Storage_AngleToSlot`），改这一处即可全局修正方向，**不要**再去改
-   `host_comm.c` 里的 CCW/CW 映射，两处同改会互相抵消；
-   上电时 `[storage] init ok: ... dir=+|-` 那行日志可直接读出当前编入的符号，
+   该常量同时作用于 `Storage_RotateBySlot` 与 `Storage_RotateToSlot` 两条路径，
+   改这一处即可全局修正方向，**不要**再去改 `host_comm.c` 里的 CCW/CW 映射，
+   两处同改会互相抵消；上电时 `[storage] init ok: ... dir=+|-` 那行日志可直接读出当前编入的符号，
    无需开盖查看宏；
 3. 若更换了减速箱（如 36:1 或 2006 电机）：在 `User/Device/DJ_Motor/dji_3508.h` 中修改 `M3508_DEC`；
 4. 槽位 0 与上电姿态存在固定偏差时（而非机械安装问题）：调整

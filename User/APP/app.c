@@ -129,6 +129,65 @@ void App_Init(void)
 #endif
 }
 
+/**
+ * ============================================================================
+ * 业务主控状态机流转图 (App State Machine Topology)
+ * ============================================================================
+ *
+ *               [ 上电复位 ]
+ *                    │
+ *                    ▼
+ *            APP_STATE_INIT ───────────────(异物自检失败)─────────────┐
+ *                    │                                               │
+ *               (自检通过)                                            │
+ *                    │                                               │
+ *                    ▼                                               ▼
+ *            APP_STATE_IDLE <──────────┐                    APP_STATE_ERROR
+ *                    │                 │                     (机构停机/报警)
+ *               (收到新任务)       (归位完成)                          ▲
+ *                    │                 │                             │
+ *                    ▼                 │                             │
+ *       APP_STATE_MOVING_TO_TARGET     │                             │
+ *                    │                 │                             │
+ *                (到位静止)            │                             │
+ *                    │                 │                             │
+ *                    ▼                 │                             │
+ *        APP_STATE_WAIT_PERMISSION     │                             │
+ *                    │                 │                             │
+ *               (上位机许可)            │                             │
+ *                    │                 │                             │
+ *                    ▼                 │                             │
+ *           APP_STATE_GRIP_DOWN        │                             │
+ *                    │                 │                             │
+ *                 (下潜到位)           │                             │
+ *                    │                 │                             │
+ *                    ▼                 │                             │
+ *           APP_STATE_GRIP_CLOSE       │                             │
+ *                    │                 │                             │
+ *                 (闭合完成)           │                             │
+ *                    │                 │                             │
+ *                    ▼                 │                             │
+ *           APP_STATE_GRIP_CHECK       │                             │
+ *              │             │         │                             │
+ *          (抓取成功)     (抓取失败)    │                             │
+ *              │             │         │                             │
+ *              ▼             ▼         │                             │
+ *      APP_STATE_GRIP_UP   APP_STATE_GRIP_FAIL                       │
+ *              │             │(重试或超时60s)                         │
+ *              │             └─────────┘                             │
+ *              ▼                                                     │
+ *     APP_STATE_MOVING_TO_PLACE                                      │
+ *              │                                                     │
+ *          (到达放置区)                                               │
+ *              │                                                     │
+ *              ▼                                                     │
+ *      APP_STATE_RELEASE ──(释放完成)──> APP_STATE_RETURN_HOME        │
+ *                                                                    │
+ *   [全局门禁]:                                                      │
+ *   - 任何状态检测到 MotionSys FAULT 或单步超时 ──> 触发进入 ─────────┘
+ *   - 任何状态收到 HOST_FLAG_ESTOP ────────────> 锁存进入 APP_STATE_ESTOP
+ * ============================================================================
+ */
 void App_Poll(void)
 {
     uint32_t now = SysTime_GetMs();
@@ -257,6 +316,7 @@ void App_Poll(void)
         UART_Port_Printf(&uart1_port, "[app] Arrived at target pos. Waiting for HOST PERMIT signal...\r\n");
 #endif
         s_app.permit_arm_tick = now;
+        HostComm_ReportPickReached();
 
 #if (APP_REQUIRE_PERMIT_SIGNAL == 0)
         /* 调试旁路模式: 自动视为获得许可 */
@@ -411,9 +471,9 @@ void App_Poll(void)
             MotionSys_XY_MoveTo(s_app.target_x_mm, s_app.target_y_mm, APP_FEED_RATE_MM_S);
             App_SetState(APP_STATE_MOVING_TO_TARGET);
         }
-        else if (now - s_app.state_tick >= 60000U)
+        else if (now - s_app.state_tick >= APP_TIMEOUT_RETRY_MS)
         {
-            /* 超过 60s 未收到上位机重试指令, 回退至 IDLE 待命 */
+            /* 超过时限未收到上位机重试指令, 回退至 IDLE 待命 */
             App_SetState(APP_STATE_IDLE);
         }
         break;
