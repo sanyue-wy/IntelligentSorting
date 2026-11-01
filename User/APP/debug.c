@@ -25,6 +25,78 @@
  * 公共部分(TIM7 1ms 节拍 + UART/CAN 驱动接入, 由 task_it.c 统一注册)不受宏控制, 始终初始化。
  *============================================================================*/
 
+/*==============================================================================
+ * 共享自检工具(第6/7/8/10/11/12/14 层复用)
+ * 原先每层各写一份完全相同的实现, 现合并到一处。用组合守卫保证"各层仍可
+ * 单独打开"的既有性质: 未启用层的实现不参与编译, static inline 未引用时
+ * 也不会产生 -Wunused-function 告警。
+ *============================================================================*/
+#if (dji_motor_debug==1) || (storage_debug==1) || (motion_debug==1) || (full_motion_debug==1)
+/* newlib-nano 无 float printf: 浮点按比例四舍五入到整数再打印 */
+static inline long Debug_ToFixed(float v, float scale)
+{
+    float s = v * scale;
+    return (long)((s >= 0.0f) ? (s + 0.5f) : (s - 0.5f));
+}
+
+/* 三种打印口径共用同一套四舍五入: 0.1° / mm->µm / 0.01mm */
+static inline long Debug_ToDeci(float v)  { return Debug_ToFixed(v, 10.0f); }
+static inline long Debug_ToUm(float v)    { return Debug_ToFixed(v, 1000.0f); }
+static inline long Debug_ToCenti(float v) { return Debug_ToFixed(v, 100.0f); }
+
+static inline long Debug_Abs(long v)
+{
+    return (v < 0L) ? -v : v;
+}
+#endif
+
+#if (servo_debug==1) || (grip_debug==1) || (tray_debug==1)
+#define DEBUG_SERVO_PWM_FREQ_HZ  50U   /* 与 servo.c 的 SERVO_FREQ_HZ 一致 */
+#define DEBUG_SERVO_PULSE_TOL_US 20U   /* 回读脉宽与期望值的允许误差(µs) */
+
+/* 回读 TIM1 CHx 当前输出脉宽(µs): CCR 高电平计数 -> 微秒
+   周期取 ARR 寄存器(drv_pwm 已按 50Hz 重算) */
+static inline uint32_t Debug_ReadPulseUs(uint32_t hw_ch)
+{
+  uint32_t ticks  = __HAL_TIM_GET_COMPARE(&htim1, hw_ch);
+  uint32_t period = __HAL_TIM_GET_AUTORELOAD(&htim1) + 1U;
+
+  if (period <= 1U)
+  {
+    return 0U;
+  }
+  return (uint32_t)(((uint64_t)ticks * 1000000U) / ((uint64_t)period * DEBUG_SERVO_PWM_FREQ_HZ));
+}
+
+/* 角度 -> 期望脉宽(µs), 与 servo.c 的 0~270° 换算同式 */
+static inline uint32_t Debug_ExpPulseUs(uint16_t deg)
+{
+  if (deg > SERVO_ANGLE_270_MAX)
+  {
+    deg = SERVO_ANGLE_270_MAX;
+  }
+  return (uint32_t)((int32_t)SERVO_MIN_US +
+                    ((int32_t)deg * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US)) /
+                    SERVO_ANGLE_270_MAX);
+}
+#endif
+
+#if (grip_debug==1) || (storage_debug==1) || (tray_debug==1)
+/* 记一次核对结果并打印(轮内计数由各层自己持有, 轮末汇总) */
+static void Debug_TestReport(const char *layer, const char *tag,
+                             uint32_t *steps, uint32_t *err, uint8_t ok)
+{
+  (*steps)++;
+  if (!ok)
+  {
+    (*err)++;
+  }
+  UART_Port_Printf(&uart1_port, "[%s] %s %s | steps=%lu err=%lu\r\n",
+                   layer, tag, (ok != 0U) ? "[ok]" : "[FAIL]",
+                   (unsigned long)*steps, (unsigned long)*err);
+}
+#endif
+
 //数据结构区域
 #if vofa_debug==1
 static PID_Controller_t s_vofa_pid;   /* 速度环测试实例 */
@@ -92,17 +164,6 @@ static uint8_t  s_dji_step = 0;
 static float    s_dji_target_angle = 0.0f;
 static uint32_t s_dji_rounds = 0;
 static uint32_t s_dj_run_count = 0;
-
-/* newlib-nano 无 float printf, 定点转 0.1 度输出 */
-static inline long DJ_ToDeci(float deg)
-{
-    return (long)((deg >= 0.0f) ? (deg * 10.0f + 0.5f) : (deg * 10.0f - 0.5f));
-}
-
-static inline long DJ_Abs(long v)
-{
-    return (v < 0L) ? -v : v;
-}
 
 /* CAN ESR 错误寄存器解码(方便串口定位未通电/断线/无终端电阻) */
 static inline const char *DJ_DecodeCanEsr(uint32_t esr)
@@ -211,9 +272,8 @@ static void Debug_VofaResume(void)
 #endif
 
 #if servo_debug==1
-/* ---- 第7层 servo_debug: 舵机 0~270° 扫描, 回读 CCR 核对脉宽 ---- */
-#define SERVO_TEST_FREQ_HZ   50U   /* 与 servo.c 的 SERVO_FREQ_HZ 一致 */
-#define SERVO_TEST_TOL_US    20U   /* 回读脉宽与期望的允许误差(µs) */
+/* ---- 第7层 servo_debug: 舵机 0~270° 扫描, 回读 CCR 核对脉宽 ----
+   脉宽回读/期望换算/容差见文件头"共享自检工具" */
 #define SERVO_TEST_STEP_DEG  15    /* 扫描步进(度), 270/15 = 18 步 */
 #define SERVO_TEST_STEP_MS   150U  /* 每步间隔(ms), 全程约 5.4s */
 typedef enum {
@@ -238,8 +298,6 @@ static uint32_t s_sv_err   = 0;   /* 有通道不一致的步数 */
    -> 等动作时长走完 -> 到位核对(角度 + 脉宽 + 终态)。
    判据: 期望角度、模块回报角度、回读脉宽(±容差)三者一致, 且忙碌标志
    动作中置起、到位后自动落下 -> 轮末汇总 [PASS]/[FAIL]。(舵机会动!) */
-#define GRIP_TEST_FREQ_HZ  50U    /* 与 servo.c 的 SERVO_FREQ_HZ 一致 */
-#define GRIP_TEST_TOL_US   20U    /* 回读脉宽与期望值的允许误差(µs) */
 #define GRIP_TEST_TO_MS    3000U  /* 单步超时(动作时长估算留足富余) */
 #define GRIP_TEST_GAP_MS   2000U  /* 轮末间隔 */
 typedef enum {
@@ -398,8 +456,6 @@ static uint32_t s_sg_err;    /* 一轮内不一致步数 */
 
    注意: 本层会让托盘整程转动, 先确认托盘上无遮挡/走线不受限。
    与 servo_debug 部分重叠(都驱动 TIM1 通道), 本层只用 CH3。 */
-#define TRAY_TEST_FREQ_HZ  50U    /* 与 servo.c 的 SERVO_FREQ_HZ 一致 */
-#define TRAY_TEST_TOL_US   20U    /* 回读脉宽与期望值的允许误差(µs) */
 #define TRAY_TEST_TO_MS    3000U  /* 单步超时(动作时长估算留足富余) */
 #define TRAY_TEST_GAP_MS   2000U  /* 轮末间隔 */
 
@@ -501,43 +557,23 @@ static void Debug_UartRxCallback(UART_PortObject *port, uint8_t *data, uint16_t 
 static void Debug_UsbRxCallback(uint8_t *buf, uint16_t len);
 #endif
 #if servo_debug==1
-static uint32_t Debug_ServoReadPulseUs(uint32_t channel);
 static void Debug_ServoSetAndCheck(int16_t angle);
 #endif
 #if grip_debug==1
-static uint32_t Debug_GripReadPulseUs(uint32_t channel);
-static uint32_t Debug_GripExpPulseUs(uint16_t deg);
 static uint8_t  Debug_GripPulseOk(const char *tag, uint32_t channel, uint16_t deg);
 static void     GripTest_Report(const char *tag, uint8_t ok);
 #endif
 #if storage_debug==1
-static long SG_ToDeci(float deg);
-static long SG_Abs(long v);
 static void StorageTest_Report(const char *tag, uint8_t ok);
 static void StorageTest_Status(const char *tag);
 #endif
 #if tray_debug==1
-static uint32_t Debug_TrayReadPulseUs(uint32_t channel);
-static uint32_t Debug_TrayExpPulseUs(uint16_t deg);
 static uint8_t  Debug_TrayPulseOk(const char *tag, uint16_t deg);
 static void     TrayTest_Report(const char *tag, uint8_t ok);
 #endif
 #if motion_debug==1
-static long   MT_ToUm(float v);
-static long   MT_Abs(long v);
 static void   MotionTest_Check(const char *tag);
 static void   MotionTest_Fail(const char *why);
-#endif
-#if full_motion_debug==1
-static long FMT_ToCenti(float v)
-{
-  return (long)((v >= 0.0f) ? (v * 100.0f + 0.5f) : (v * 100.0f - 0.5f));
-}
-
-static long FMT_Abs(long v)
-{
-  return (v < 0L) ? -v : v;
-}
 #endif
 #if host_debug==1 && HT_AUTO_TEST==1
 static void HostTest_Send(uint8_t flags, int32_t x_um, int32_t y_um,
@@ -610,22 +646,6 @@ static void Debug_UsbRxCallback(uint8_t *buf, uint16_t len)
 
 #if servo_debug==1
 /**
-  * @brief  回读 TIM1 CHx 当前输出脉宽(µs): CCR 高电平计数 -> 微秒
-  * @note   周期取 ARR 寄存器(drv_pwm 已按 50Hz 重算), 频率须与 servo.c 一致
-  */
-static uint32_t Debug_ServoReadPulseUs(uint32_t channel)
-{
-  uint32_t ticks  = __HAL_TIM_GET_COMPARE(&htim1, channel);
-  uint32_t period = __HAL_TIM_GET_AUTORELOAD(&htim1) + 1U;
-
-  if (period <= 1U)
-  {
-    return 0U;
-  }
-  return (uint32_t)(((uint64_t)ticks * 1000000U) / ((uint64_t)period * SERVO_TEST_FREQ_HZ));
-}
-
-/**
   * @brief  三路同送 angle, 逐通道核对实际脉宽与期望值
   * @note   期望值按 0~270 钳位后的角度计算, 与 servo.c 换算同式,
   *         因此越界入参顺带覆盖 Servo_SetAngle_270 的钳位行为;
@@ -639,8 +659,7 @@ static void Debug_ServoSetAndCheck(int16_t angle)
 
   if (clamped > SERVO_ANGLE_270_MAX) clamped = SERVO_ANGLE_270_MAX;
   if (clamped < 0)                   clamped = 0;
-  expected = (int32_t)SERVO_MIN_US +
-             ((int32_t)clamped * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US)) / SERVO_ANGLE_270_MAX;
+  expected = (int32_t)Debug_ExpPulseUs((uint16_t)clamped);
 
   for (uint8_t i = 0; i < 3U; i++)
   {
@@ -648,13 +667,13 @@ static void Debug_ServoSetAndCheck(int16_t angle)
     int32_t  diff;
 
     Servo_SetAngle_270(s_sv_ch[i], angle);
-    actual = Debug_ServoReadPulseUs(s_sv_ch[i]);
+    actual = Debug_ReadPulseUs(s_sv_ch[i]);
     diff   = (int32_t)actual - expected;
     if (diff < 0)
     {
       diff = -diff;
     }
-    if (diff > (int32_t)SERVO_TEST_TOL_US)
+    if (diff > (int32_t)DEBUG_SERVO_PULSE_TOL_US)
     {
       bad++;
       UART_Port_Printf(&uart1_port,
@@ -677,45 +696,13 @@ static void Debug_ServoSetAndCheck(int16_t angle)
 
 #if grip_debug==1
 /**
-  * @brief  回读 TIM1 CHx 当前输出脉宽(µs)
-  * @note   与 Debug_ServoReadPulseUs 同式: 周期取 ARR 寄存器(drv_pwm 已按
-  *         50Hz 重算), 频率须与 servo.c 一致
-  */
-static uint32_t Debug_GripReadPulseUs(uint32_t channel)
-{
-  uint32_t hw_ch  = Servo_GetHwChannel((ServoChannel_e)channel);
-  uint32_t ticks  = __HAL_TIM_GET_COMPARE(&htim1, hw_ch);
-  uint32_t period = __HAL_TIM_GET_AUTORELOAD(&htim1) + 1U;
-
-  if (period <= 1U)
-  {
-    return 0U;
-  }
-  return (uint32_t)(((uint64_t)ticks * 1000000U) / ((uint64_t)period * GRIP_TEST_FREQ_HZ));
-}
-
-/**
-  * @brief  角度 -> 期望脉宽(µs), 与 servo.c 的 0~270° 换算同式
-  */
-static uint32_t Debug_GripExpPulseUs(uint16_t deg)
-{
-  if (deg > SERVO_ANGLE_270_MAX)
-  {
-    deg = SERVO_ANGLE_270_MAX;
-  }
-  return (uint32_t)((int32_t)SERVO_MIN_US +
-                    ((int32_t)deg * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US)) /
-                    SERVO_ANGLE_270_MAX);
-}
-
-/**
   * @brief  核对某通道回读脉宽与期望角度是否一致(不一致当场打 [FAIL] 明细)
-  * @retval 1 一致(±GRIP_TEST_TOL_US); 0 不一致
+  * @retval 1 一致(±DEBUG_SERVO_PULSE_TOL_US); 0 不一致
   */
 static uint8_t Debug_GripPulseOk(const char *tag, uint32_t channel, uint16_t deg)
 {
-  uint32_t exp  = Debug_GripExpPulseUs(deg);
-  uint32_t act  = Debug_GripReadPulseUs(channel);
+  uint32_t exp  = Debug_ExpPulseUs(deg);
+  uint32_t act  = Debug_ReadPulseUs(Servo_GetHwChannel((ServoChannel_e)channel));
   int32_t  diff = (int32_t)act - (int32_t)exp;
   uint8_t  ok;
 
@@ -723,7 +710,7 @@ static uint8_t Debug_GripPulseOk(const char *tag, uint32_t channel, uint16_t deg
   {
     diff = -diff;
   }
-  ok = (diff <= (int32_t)GRIP_TEST_TOL_US) ? 1U : 0U;
+  ok = (diff <= (int32_t)DEBUG_SERVO_PULSE_TOL_US) ? 1U : 0U;
   if (!ok)
   {
     UART_Port_Printf(&uart1_port,
@@ -737,41 +724,15 @@ static uint8_t Debug_GripPulseOk(const char *tag, uint32_t channel, uint16_t deg
 /* 记一次核对结果并打印(轮内计数, 轮末汇总) */
 static void GripTest_Report(const char *tag, uint8_t ok)
 {
-  s_gt_steps++;
-  if (!ok)
-  {
-    s_gt_err++;
-  }
-  UART_Port_Printf(&uart1_port, "[grip] %s %s | steps=%lu err=%lu\r\n",
-                   tag, (ok != 0U) ? "[ok]" : "[FAIL]",
-                   (unsigned long)s_gt_steps, (unsigned long)s_gt_err);
+  Debug_TestReport("grip", tag, &s_gt_steps, &s_gt_err, ok);
 }
 #endif
 
 #if storage_debug==1
-/* newlib-nano 无 float printf: 角度一律 x10 变整数打印(0.1° 分辨率) */
-static long SG_ToDeci(float deg)
-{
-  float s = deg * 10.0f;
-  return (long)((s >= 0.0f) ? (s + 0.5f) : (s - 0.5f));
-}
-
-static long SG_Abs(long v)
-{
-  return (v < 0L) ? -v : v;
-}
-
 /* 记一次核对结果并打印(轮内计数, 轮末汇总) */
 static void StorageTest_Report(const char *tag, uint8_t ok)
 {
-  s_sg_steps++;
-  if (!ok)
-  {
-    s_sg_err++;
-  }
-  UART_Port_Printf(&uart1_port, "[storage] %s %s | steps=%lu err=%lu\r\n",
-                   tag, (ok != 0U) ? "[ok]" : "[FAIL]",
-                   (unsigned long)s_sg_steps, (unsigned long)s_sg_err);
+  Debug_TestReport("storage", tag, &s_sg_steps, &s_sg_err, ok);
 }
 
 /* 状态行: 槽位/状态/角度(实际,目标)/误差 + 驱动反馈/编码器/速度/模式 ——
@@ -779,18 +740,18 @@ static void StorageTest_Report(const char *tag, uint8_t ok)
 static void StorageTest_Status(const char *tag)
 {
   DJ_Motor_t *m = STORAGE_MOTOR;
-  long ta = SG_ToDeci(Storage_GetTargetAngle());
-  long aa = SG_ToDeci(Storage_GetActualAngle());
-  long er = SG_ToDeci(Storage_GetAngleError());
+  long ta = Debug_ToDeci(Storage_GetTargetAngle());
+  long aa = Debug_ToDeci(Storage_GetActualAngle());
+  long er = Debug_ToDeci(Storage_GetAngleError());
 
   UART_Port_Printf(&uart1_port,
                    "[storage] %s: state=%d slot=%d tgt=%ld.%ld act=%ld.%ld err=%ld.%ld "
                    "| enc=%u spd=%d norx=%u mode=%d rx_once=%u\r\n",
                    tag,
                    (int)Storage_GetState(), (int)Storage_GetSlot(),
-                   ta / 10L, SG_Abs(ta % 10L),
-                   aa / 10L, SG_Abs(aa % 10L),
-                   er / 10L, SG_Abs(er % 10L),
+                   ta / 10L, Debug_Abs(ta % 10L),
+                   aa / 10L, Debug_Abs(aa % 10L),
+                   er / 10L, Debug_Abs(er % 10L),
                    (unsigned)m->angle, (int)m->speed, (unsigned)m->no_rx_count,
                    (int)m->mode, (unsigned)m->rx_once);
 }
@@ -798,47 +759,13 @@ static void StorageTest_Status(const char *tag)
 
 #if tray_debug==1
 /**
-  * @brief  回读 TIM1 CHx 当前输出脉宽(µs)
-  * @note   与 Debug_ServoReadPulseUs / Debug_GripReadPulseUs 同式。三处各自
-  *         独立一份是沿用本工程"每层自包含、按宏裁剪"的写法(各层可单独打开,
-  *         共享函数反而要在多个宏之间做组合守卫)。周期取 ARR 寄存器
-  *         (drv_pwm 已按 50Hz 重算), 频率须与 servo.c 一致
-  */
-static uint32_t Debug_TrayReadPulseUs(uint32_t channel)
-{
-  uint32_t hw_ch  = Servo_GetHwChannel((ServoChannel_e)channel);
-  uint32_t ticks  = __HAL_TIM_GET_COMPARE(&htim1, hw_ch);
-  uint32_t period = __HAL_TIM_GET_AUTORELOAD(&htim1) + 1U;
-
-  if (period <= 1U)
-  {
-    return 0U;
-  }
-  return (uint32_t)(((uint64_t)ticks * 1000000U) / ((uint64_t)period * TRAY_TEST_FREQ_HZ));
-}
-
-/**
-  * @brief  角度 -> 期望脉宽(µs), 与 servo.c 的 0~270° 换算同式
-  */
-static uint32_t Debug_TrayExpPulseUs(uint16_t deg)
-{
-  if (deg > SERVO_ANGLE_270_MAX)
-  {
-    deg = SERVO_ANGLE_270_MAX;
-  }
-  return (uint32_t)((int32_t)SERVO_MIN_US +
-                    ((int32_t)deg * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US)) /
-                    SERVO_ANGLE_270_MAX);
-}
-
-/**
   * @brief  核对 CH3 回读脉宽与期望角度是否一致(不一致当场打 [FAIL] 明细)
-  * @retval 1 一致(±TRAY_TEST_TOL_US); 0 不一致
+  * @retval 1 一致(±DEBUG_SERVO_PULSE_TOL_US); 0 不一致
   */
 static uint8_t Debug_TrayPulseOk(const char *tag, uint16_t deg)
 {
-  uint32_t exp  = Debug_TrayExpPulseUs(deg);
-  uint32_t act  = Debug_TrayReadPulseUs(TRAY_SERVO_CH);
+  uint32_t exp  = Debug_ExpPulseUs(deg);
+  uint32_t act  = Debug_ReadPulseUs(Servo_GetHwChannel((ServoChannel_e)TRAY_SERVO_CH));
   int32_t  diff = (int32_t)act - (int32_t)exp;
   uint8_t  ok;
 
@@ -846,7 +773,7 @@ static uint8_t Debug_TrayPulseOk(const char *tag, uint16_t deg)
   {
     diff = -diff;
   }
-  ok = (diff <= (int32_t)TRAY_TEST_TOL_US) ? 1U : 0U;
+  ok = (diff <= (int32_t)DEBUG_SERVO_PULSE_TOL_US) ? 1U : 0U;
   if (!ok)
   {
     UART_Port_Printf(&uart1_port,
@@ -859,30 +786,11 @@ static uint8_t Debug_TrayPulseOk(const char *tag, uint16_t deg)
 /* 记一次核对结果并打印(轮内计数, 轮末汇总) */
 static void TrayTest_Report(const char *tag, uint8_t ok)
 {
-  s_tt_steps++;
-  if (!ok)
-  {
-    s_tt_err++;
-  }
-  UART_Port_Printf(&uart1_port, "[tray] %s %s | steps=%lu err=%lu\r\n",
-                   tag, (ok != 0U) ? "[ok]" : "[FAIL]",
-                   (unsigned long)s_tt_steps, (unsigned long)s_tt_err);
+  Debug_TestReport("tray", tag, &s_tt_steps, &s_tt_err, ok);
 }
 #endif
 
 #if motion_debug==1
-/* mm -> µm(long, 四舍五入; newlib-nano 无 float printf, 一律整数打印) */
-static long MT_ToUm(float v)
-{
-    float s = v * 1000.0f;
-    return (long)((s >= 0.0f) ? (s + 0.5f) : (s - 0.5f));
-}
-
-static long MT_Abs(long v)
-{
-    return (v < 0L) ? -v : v;
-}
-
 /**
   * @brief  到位检查: 参考(规划)坐标严判 50µm(规划层数学自检),
   *         实际(闭环反馈)坐标判 1mm(QPos 流式跟随精度)
@@ -895,10 +803,10 @@ static void MotionTest_Check(const char *tag)
 
     MotionSys_XY_GetCmdPos(&cx, &cy);
     MotionSys_XY_GetActualPos(&ax, &ay);
-    dcx = MT_Abs(MT_ToUm(cx - s_mt_exp_x));
-    dcy = MT_Abs(MT_ToUm(cy - s_mt_exp_y));
-    dax = MT_Abs(MT_ToUm(ax - s_mt_exp_x));
-    day = MT_Abs(MT_ToUm(ay - s_mt_exp_y));
+    dcx = Debug_Abs(Debug_ToUm(cx - s_mt_exp_x));
+    dcy = Debug_Abs(Debug_ToUm(cy - s_mt_exp_y));
+    dax = Debug_Abs(Debug_ToUm(ax - s_mt_exp_x));
+    day = Debug_Abs(Debug_ToUm(ay - s_mt_exp_y));
     ok = (dcx <= MT_TOL_CMD_UM && dcy <= MT_TOL_CMD_UM &&
           dax <= MT_TOL_ACT_UM && day <= MT_TOL_ACT_UM) ? 1U : 0U;
 
@@ -913,7 +821,7 @@ static void MotionTest_Check(const char *tag)
     UART_Port_Printf(&uart1_port,
                      "[motion] [%s] %s | exp=(%ld,%ld) cmd_err=(%ld,%ld) act_err=(%ld,%ld)um\r\n",
                      ok ? "PASS" : "FAIL", tag,
-                     MT_ToUm(s_mt_exp_x), MT_ToUm(s_mt_exp_y),
+                     Debug_ToUm(s_mt_exp_x), Debug_ToUm(s_mt_exp_y),
                      dcx, dcy, dax, day);
 }
 
@@ -1313,8 +1221,8 @@ void debug_init(void)
 
     UART_Port_Printf(&uart1_port,
                      "[full_motion] init ok: CoreXY(max=%ld.%01ld,%ld.%01ld) + Grip + Tray + Storage | ready\r\n",
-                     (long)MS_XY_X_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_X_MAX) % 100L) / 10L),
-                     (long)MS_XY_Y_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_Y_MAX) % 100L) / 10L));
+                     (long)MS_XY_X_MAX, (long)(Debug_Abs(Debug_ToCenti(MS_XY_X_MAX) % 100L) / 10L),
+                     (long)MS_XY_Y_MAX, (long)(Debug_Abs(Debug_ToCenti(MS_XY_Y_MAX) % 100L) / 10L));
 #endif
 }
 
@@ -1536,7 +1444,7 @@ void debug_run(void)
                 s_dji_tick  = now;
                 s_dji_track_tick = now;
 
-                long tgt_d = DJ_ToDeci(s_dji_target_angle);
+                long tgt_d = Debug_ToDeci(s_dji_target_angle);
                 UART_Port_Printf(&uart1_port,
                                  "\r\n[dji][PASS] CAN feedback 0x%03X received! (enc=%u spd=%d rpm cur=%d mA)\r\n"
                                  "[dji][INFO] Origin established (0.0 deg). Starting 1s/60deg test (6 steps x 60deg = 360deg)\r\n"
@@ -1544,7 +1452,7 @@ void debug_run(void)
                                  0x200U + DJ_TEST_ID,
                                  (unsigned)DJ_TEST_MOTOR->angle, (int)DJ_TEST_MOTOR->speed, (int)DJ_TEST_MOTOR->current,
                                  (unsigned)DJ_TEST_STEPS_PER_REV,
-                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L));
+                                 tgt_d / 10L, Debug_Abs(tgt_d % 10L));
             }
             else if (now - s_dji_tick >= 1000U)
             {
@@ -1578,11 +1486,11 @@ void debug_run(void)
             if (now - s_dji_track_tick >= 50U)
             {
                 s_dji_track_tick = now;
-                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
-                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                long trk_act = Debug_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = Debug_ToDeci(s_dji_target_angle);
                 UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
-                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
-                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (trk_tgt < 0L) ? "-" : "", Debug_Abs(trk_tgt / 10L), Debug_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", Debug_Abs(trk_act / 10L), Debug_Abs(trk_act % 10L),
                                  (int)DJ_TEST_MOTOR->speed,
                                  (int)DJ_TEST_MOTOR->setCurrent,
                                  (unsigned)s_dji_step);
@@ -1592,15 +1500,15 @@ void debug_run(void)
             if (now - s_dji_track_tick >= 200U)
             {
                 s_dji_track_tick = now;
-                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
-                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
-                long trk_err = DJ_ToDeci(DJ_TEST_MOTOR->total_angle - s_dji_target_angle);
+                long trk_act = Debug_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = Debug_ToDeci(s_dji_target_angle);
+                long trk_err = Debug_ToDeci(DJ_TEST_MOTOR->total_angle - s_dji_target_angle);
                 UART_Port_Printf(&uart1_port,
                                  "[dji][RUN] FWD %u/%u | tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld) | cur_cmd=%d mA spd=%d enc=%u | norx=%u run_cnt=%lu\r\n",
                                  (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
-                                 trk_tgt / 10L, DJ_Abs(trk_tgt % 10L),
-                                 trk_act / 10L, DJ_Abs(trk_act % 10L),
-                                 (trk_err < 0L) ? "-" : "+", DJ_Abs(trk_err / 10L), DJ_Abs(trk_err % 10L),
+                                 trk_tgt / 10L, Debug_Abs(trk_tgt % 10L),
+                                 trk_act / 10L, Debug_Abs(trk_act % 10L),
+                                 (trk_err < 0L) ? "-" : "+", Debug_Abs(trk_err / 10L), Debug_Abs(trk_err % 10L),
                                  (int)DJ_TEST_MOTOR->setCurrent, (int)DJ_TEST_MOTOR->speed,
                                  (unsigned)DJ_TEST_MOTOR->angle,
                                  (unsigned)DJ_TEST_MOTOR->no_rx_count, (unsigned long)s_dj_run_count);
@@ -1612,16 +1520,16 @@ void debug_run(void)
             {
                 float act_angle = DJ_TEST_MOTOR->total_angle;
                 float err       = act_angle - s_dji_target_angle;
-                long tgt_d      = DJ_ToDeci(s_dji_target_angle);
-                long act_d      = DJ_ToDeci(act_angle);
-                long err_d      = DJ_ToDeci(err);
+                long tgt_d      = Debug_ToDeci(s_dji_target_angle);
+                long act_d      = Debug_ToDeci(act_angle);
+                long err_d      = Debug_ToDeci(err);
 
                 UART_Port_Printf(&uart1_port,
                                  "[dji][STEP] <<< FWD Step %u/%u done: tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld deg) spd=%d rpm cur=%d mA\r\n",
                                  (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
-                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L),
-                                 act_d / 10L, DJ_Abs(act_d % 10L),
-                                 (err_d < 0L) ? "-" : "+", DJ_Abs(err_d / 10L), DJ_Abs(err_d % 10L),
+                                 tgt_d / 10L, Debug_Abs(tgt_d % 10L),
+                                 act_d / 10L, Debug_Abs(act_d % 10L),
+                                 (err_d < 0L) ? "-" : "+", Debug_Abs(err_d / 10L), Debug_Abs(err_d % 10L),
                                  (int)DJ_TEST_MOTOR->speed, (int)DJ_TEST_MOTOR->current);
 
                 s_dji_step++;
@@ -1631,11 +1539,11 @@ void debug_run(void)
                     DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
                     s_dji_tick = now;
 
-                    long nxt_d = DJ_ToDeci(s_dji_target_angle);
+                    long nxt_d = Debug_ToDeci(s_dji_target_angle);
                     UART_Port_Printf(&uart1_port,
                                      "[dji][STEP] >>> FWD Step %u/%u: target=%ld.%ld deg\r\n",
                                      (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
-                                     nxt_d / 10L, DJ_Abs(nxt_d % 10L));
+                                     nxt_d / 10L, Debug_Abs(nxt_d % 10L));
                 }
                 else
                 {
@@ -1651,10 +1559,10 @@ void debug_run(void)
                     s_dji_target_angle += DJ_TEST_STEP_DEG;
                     DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
                     s_dji_tick = now;
-                    long nxt_d = DJ_ToDeci(s_dji_target_angle);
+                    long nxt_d = Debug_ToDeci(s_dji_target_angle);
                     UART_Port_Printf(&uart1_port,
                                      "[dji][STEP] >>> Continue Step: target=%ld.%ld deg\r\n",
-                                     nxt_d / 10L, DJ_Abs(nxt_d % 10L));
+                                     nxt_d / 10L, Debug_Abs(nxt_d % 10L));
 #endif
                 }
             }
@@ -1666,11 +1574,11 @@ void debug_run(void)
             if (now - s_dji_track_tick >= 50U)
             {
                 s_dji_track_tick = now;
-                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
-                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                long trk_act = Debug_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = Debug_ToDeci(s_dji_target_angle);
                 UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
-                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
-                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (trk_tgt < 0L) ? "-" : "", Debug_Abs(trk_tgt / 10L), Debug_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", Debug_Abs(trk_act / 10L), Debug_Abs(trk_act % 10L),
                                  (int)DJ_TEST_MOTOR->speed,
                                  (int)DJ_TEST_MOTOR->setCurrent,
                                  (unsigned)s_dji_step);
@@ -1686,11 +1594,11 @@ void debug_run(void)
                 s_dji_tick  = now;
                 s_dji_track_tick = now;
 
-                long tgt_d = DJ_ToDeci(s_dji_target_angle);
+                long tgt_d = Debug_ToDeci(s_dji_target_angle);
                 UART_Port_Printf(&uart1_port,
                                  "[dji][STEP] >>> REV Step %u/%u: target=%ld.%ld deg\r\n",
                                  (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
-                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L));
+                                 tgt_d / 10L, Debug_Abs(tgt_d % 10L));
             }
             break;
 
@@ -1700,11 +1608,11 @@ void debug_run(void)
             if (now - s_dji_track_tick >= 50U)
             {
                 s_dji_track_tick = now;
-                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
-                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                long trk_act = Debug_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = Debug_ToDeci(s_dji_target_angle);
                 UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
-                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
-                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (trk_tgt < 0L) ? "-" : "", Debug_Abs(trk_tgt / 10L), Debug_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", Debug_Abs(trk_act / 10L), Debug_Abs(trk_act % 10L),
                                  (int)DJ_TEST_MOTOR->speed,
                                  (int)DJ_TEST_MOTOR->setCurrent,
                                  (unsigned)s_dji_step);
@@ -1714,15 +1622,15 @@ void debug_run(void)
             if (now - s_dji_track_tick >= 200U)
             {
                 s_dji_track_tick = now;
-                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
-                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
-                long trk_err = DJ_ToDeci(DJ_TEST_MOTOR->total_angle - s_dji_target_angle);
+                long trk_act = Debug_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = Debug_ToDeci(s_dji_target_angle);
+                long trk_err = Debug_ToDeci(DJ_TEST_MOTOR->total_angle - s_dji_target_angle);
                 UART_Port_Printf(&uart1_port,
                                  "[dji][RUN] REV %u/%u | tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld) | cur_cmd=%d mA spd=%d enc=%u | norx=%u run_cnt=%lu\r\n",
                                  (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
-                                 trk_tgt / 10L, DJ_Abs(trk_tgt % 10L),
-                                 trk_act / 10L, DJ_Abs(trk_act % 10L),
-                                 (trk_err < 0L) ? "-" : "+", DJ_Abs(trk_err / 10L), DJ_Abs(trk_err % 10L),
+                                 trk_tgt / 10L, Debug_Abs(trk_tgt % 10L),
+                                 trk_act / 10L, Debug_Abs(trk_act % 10L),
+                                 (trk_err < 0L) ? "-" : "+", Debug_Abs(trk_err / 10L), Debug_Abs(trk_err % 10L),
                                  (int)DJ_TEST_MOTOR->setCurrent, (int)DJ_TEST_MOTOR->speed,
                                  (unsigned)DJ_TEST_MOTOR->angle,
                                  (unsigned)DJ_TEST_MOTOR->no_rx_count, (unsigned long)s_dj_run_count);
@@ -1734,16 +1642,16 @@ void debug_run(void)
             {
                 float act_angle = DJ_TEST_MOTOR->total_angle;
                 float err       = act_angle - s_dji_target_angle;
-                long tgt_d      = DJ_ToDeci(s_dji_target_angle);
-                long act_d      = DJ_ToDeci(act_angle);
-                long err_d      = DJ_ToDeci(err);
+                long tgt_d      = Debug_ToDeci(s_dji_target_angle);
+                long act_d      = Debug_ToDeci(act_angle);
+                long err_d      = Debug_ToDeci(err);
 
                 UART_Port_Printf(&uart1_port,
                                  "[dji][STEP] <<< REV Step %u/%u done: tgt=%ld.%ld act=%ld.%ld (err=%s%ld.%ld deg) spd=%d rpm cur=%d mA\r\n",
                                  (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
-                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L),
-                                 act_d / 10L, DJ_Abs(act_d % 10L),
-                                 (err_d < 0L) ? "-" : "+", DJ_Abs(err_d / 10L), DJ_Abs(err_d % 10L),
+                                 tgt_d / 10L, Debug_Abs(tgt_d % 10L),
+                                 act_d / 10L, Debug_Abs(act_d % 10L),
+                                 (err_d < 0L) ? "-" : "+", Debug_Abs(err_d / 10L), Debug_Abs(err_d % 10L),
                                  (int)DJ_TEST_MOTOR->speed, (int)DJ_TEST_MOTOR->current);
 
                 if (s_dji_step > 0U)
@@ -1753,11 +1661,11 @@ void debug_run(void)
                     DJ_SetAngle(DJ_TEST_MOTOR, s_dji_target_angle, DJ_TEST_SPEED_LIMIT);
                     s_dji_tick = now;
 
-                    long nxt_d = DJ_ToDeci(s_dji_target_angle);
+                    long nxt_d = Debug_ToDeci(s_dji_target_angle);
                     UART_Port_Printf(&uart1_port,
                                      "[dji][STEP] >>> REV Step %u/%u: target=%ld.%ld deg\r\n",
                                      (unsigned)s_dji_step, (unsigned)DJ_TEST_STEPS_PER_REV,
-                                     nxt_d / 10L, DJ_Abs(nxt_d % 10L));
+                                     nxt_d / 10L, Debug_Abs(nxt_d % 10L));
                 }
                 else
                 {
@@ -1777,11 +1685,11 @@ void debug_run(void)
             if (now - s_dji_track_tick >= 50U)
             {
                 s_dji_track_tick = now;
-                long trk_act = DJ_ToDeci(DJ_TEST_MOTOR->total_angle);
-                long trk_tgt = DJ_ToDeci(s_dji_target_angle);
+                long trk_act = Debug_ToDeci(DJ_TEST_MOTOR->total_angle);
+                long trk_tgt = Debug_ToDeci(s_dji_target_angle);
                 UART_Port_Printf(&uart1_port, "%s%ld.%ld,%s%ld.%ld,%d,%d,%u\r\n",
-                                 (trk_tgt < 0L) ? "-" : "", DJ_Abs(trk_tgt / 10L), DJ_Abs(trk_tgt % 10L),
-                                 (trk_act < 0L) ? "-" : "", DJ_Abs(trk_act / 10L), DJ_Abs(trk_act % 10L),
+                                 (trk_tgt < 0L) ? "-" : "", Debug_Abs(trk_tgt / 10L), Debug_Abs(trk_tgt % 10L),
+                                 (trk_act < 0L) ? "-" : "", Debug_Abs(trk_act / 10L), Debug_Abs(trk_act % 10L),
                                  (int)DJ_TEST_MOTOR->speed,
                                  (int)DJ_TEST_MOTOR->setCurrent,
                                  (unsigned)s_dji_step);
@@ -1797,13 +1705,13 @@ void debug_run(void)
                 s_dji_tick  = now;
                 s_dji_track_tick = now;
 
-                long tgt_d = DJ_ToDeci(s_dji_target_angle);
+                long tgt_d = Debug_ToDeci(s_dji_target_angle);
                 UART_Port_Printf(&uart1_port,
                                  "\r\n[dji][INFO] === Round %lu Start ===\r\n"
                                  "[dji][STEP] >>> FWD Step 1/%u: target=%ld.%ld deg\r\n",
                                  (unsigned long)(s_dji_rounds + 1U),
                                  (unsigned)DJ_TEST_STEPS_PER_REV,
-                                 tgt_d / 10L, DJ_Abs(tgt_d % 10L));
+                                 tgt_d / 10L, Debug_Abs(tgt_d % 10L));
             }
             break;
 
@@ -2253,8 +2161,8 @@ void debug_run(void)
         }
         UART_Port_Printf(&uart1_port,
                          "[storage] round start: ref=slot0, ang=%ld.%ld | sweep 0->5, wrap 5->0, rev\r\n",
-                         SG_ToDeci(Storage_GetActualAngle()) / 10L,
-                         SG_Abs(SG_ToDeci(Storage_GetActualAngle()) % 10L));
+                         Debug_ToDeci(Storage_GetActualAngle()) / 10L,
+                         Debug_Abs(Debug_ToDeci(Storage_GetActualAngle()) % 10L));
         s_sg_sent  = 0U;
         s_sg_slot  = 1U; /* 0 已是起点, 从 1 开始正序 */
         s_sg_state = SG_FWD;
@@ -2286,12 +2194,12 @@ void debug_run(void)
                 float d = Storage_GetTargetAngle() - tgt_exp;
                 while (d >= 180.0f)  { d -= 360.0f; }
                 while (d < -180.0f)  { d += 360.0f; }
-                ok &= (uint8_t)((SG_Abs(SG_ToDeci(d)) <= SG_ToDeci(0.5f)) ? 1U : 0U);
+                ok &= (uint8_t)((Debug_Abs(Debug_ToDeci(d)) <= Debug_ToDeci(0.5f)) ? 1U : 0U);
             }
             /* 真的下发到电机层了: 驱动 setAngle 与模块目标一致,
                且已进角度模式(1=ANGLE_MODE, 见 DJ_MotorMode_e) */
-            ok &= (uint8_t)((SG_Abs(SG_ToDeci(STORAGE_MOTOR->setAngle -
-                                              Storage_GetTargetAngle())) <= SG_ToDeci(0.5f))
+            ok &= (uint8_t)((Debug_Abs(Debug_ToDeci(STORAGE_MOTOR->setAngle -
+                                              Storage_GetTargetAngle())) <= Debug_ToDeci(0.5f))
                             ? 1U : 0U);
             ok &= (uint8_t)((STORAGE_MOTOR->mode == (uint8_t)ANGLE_MODE) ? 1U : 0U);
 
@@ -2348,25 +2256,25 @@ void debug_run(void)
             ok &= (uint8_t)((Storage_GetSlot() == s_sg_slot) ? 1U : 0U);
 
             /* 2) 角度误差在模块容差内 */
-            err = SG_Abs(SG_ToDeci(Storage_GetAngleError()));
-            ok &= (uint8_t)((err <= SG_ToDeci(STORAGE_ARRIVE_DEG)) ? 1U : 0U);
+            err = Debug_Abs(Debug_ToDeci(Storage_GetAngleError()));
+            ok &= (uint8_t)((err <= Debug_ToDeci(STORAGE_ARRIVE_DEG)) ? 1U : 0U);
 
             /* 3) 路径核对: 实际转动量 vs 最短路径理论量。
                   就近选点生效时 |Δ| <= 180°; 超过说明白转了一圈 */
-            moved = SG_Abs(SG_ToDeci(Storage_GetActualAngle() - s_sg_ang0));
-            want  = SG_Abs(SG_ToDeci(Storage_SlotToAngle(s_sg_slot) - s_sg_ang0));
-            while (want > SG_ToDeci(180.0f)) { want -= SG_ToDeci(360.0f); want = SG_Abs(want); }
-            ok &= (uint8_t)((moved <= SG_ToDeci(190.0f)) ? 1U : 0U); /* 留 10° 余量 */
-            ok &= (uint8_t)((SG_Abs(moved - want) <= SG_ToDeci(15.0f)) ? 1U : 0U);
+            moved = Debug_Abs(Debug_ToDeci(Storage_GetActualAngle() - s_sg_ang0));
+            want  = Debug_Abs(Debug_ToDeci(Storage_SlotToAngle(s_sg_slot) - s_sg_ang0));
+            while (want > Debug_ToDeci(180.0f)) { want -= Debug_ToDeci(360.0f); want = Debug_Abs(want); }
+            ok &= (uint8_t)((moved <= Debug_ToDeci(190.0f)) ? 1U : 0U); /* 留 10° 余量 */
+            ok &= (uint8_t)((Debug_Abs(moved - want) <= Debug_ToDeci(15.0f)) ? 1U : 0U);
 
             UART_Port_Printf(&uart1_port,
                              "[storage] slot %u: ang=%ld.%ld err=%ld.%ld moved=%ld.%ld want=%ld.%ld (shortest)\r\n",
                              (unsigned)s_sg_slot,
-                             SG_ToDeci(Storage_GetActualAngle()) / 10L,
-                             SG_Abs(SG_ToDeci(Storage_GetActualAngle()) % 10L),
-                             err / 10L, SG_Abs(err % 10L),
-                             moved / 10L, SG_Abs(moved % 10L),
-                             want / 10L, SG_Abs(want % 10L));
+                             Debug_ToDeci(Storage_GetActualAngle()) / 10L,
+                             Debug_Abs(Debug_ToDeci(Storage_GetActualAngle()) % 10L),
+                             err / 10L, Debug_Abs(err % 10L),
+                             moved / 10L, Debug_Abs(moved % 10L),
+                             want / 10L, Debug_Abs(want % 10L));
             StorageTest_Report("rotate: arrived(slot+err+path)", ok);
             if (!ok)
             {
@@ -2420,7 +2328,7 @@ sg_step:
             ok &= (uint8_t)((r == STORAGE_OK) ? 1U : 0U);
             ok &= (uint8_t)((Storage_GetSlot() == 4U) ? 1U : 0U);
             /* 重定义后当前角度应约为 0(零点=当时的编码器值) */
-            ok &= (uint8_t)((SG_Abs(SG_ToDeci(Storage_GetActualAngle())) <= SG_ToDeci(2.0f))
+            ok &= (uint8_t)((Debug_Abs(Debug_ToDeci(Storage_GetActualAngle())) <= Debug_ToDeci(2.0f))
                             ? 1U : 0U);
             StorageTest_Report("SetReference(4) -> ang~0, slot=4", ok);
             s_sg_tick = now;
@@ -2435,7 +2343,7 @@ sg_step:
             r = Storage_RotateToSlot(4U);
             ok &= (uint8_t)((r == STORAGE_OK) ? 1U : 0U);
             ok &= (uint8_t)((Storage_IsBusy() == false) ? 1U : 0U);
-            ok &= (uint8_t)((SG_Abs(SG_ToDeci(Storage_GetActualAngle() - a0)) <= SG_ToDeci(2.0f))
+            ok &= (uint8_t)((Debug_Abs(Debug_ToDeci(Storage_GetActualAngle() - a0)) <= Debug_ToDeci(2.0f))
                             ? 1U : 0U);
             StorageTest_Report("same-slot request: no move", ok);
         }
@@ -2931,9 +2839,9 @@ sg_step:
             UART_Port_Printf(&uart1_port,
                              "[motion] st=%d busy=%d exp=(%ld,%ld) cmd=(%ld,%ld) act=(%ld,%ld)um raw=(%ld,%ld) P=%lu F=%lu\r\n",
                              (int)mst, (int)MotionSys_XY_IsBusy(),
-                             MT_ToUm(s_mt_exp_x), MT_ToUm(s_mt_exp_y),
-                             MT_ToUm(cx), MT_ToUm(cy),
-                             MT_ToUm(ax), MT_ToUm(ay),
+                             Debug_ToUm(s_mt_exp_x), Debug_ToUm(s_mt_exp_y),
+                             Debug_ToUm(cx), Debug_ToUm(cy),
+                             Debug_ToUm(ax), Debug_ToUm(ay),
                              (long)StepMotor_ZDT[0].curPulse,
                              (long)StepMotor_ZDT[1].curPulse,
                              (unsigned long)s_mt_pass, (unsigned long)s_mt_fail);
@@ -3241,8 +3149,8 @@ sg_step:
                 s_fmt_tick = now;
                 UART_Port_Printf(&uart1_port,
                     "[full_motion] Step 2/12: XY moving from (0,0) to max (%ld.%01ld, %ld.%01ld) mm...\r\n",
-                    (long)MS_XY_X_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_X_MAX) % 100L) / 10L),
-                    (long)MS_XY_Y_MAX, (long)(FMT_Abs(FMT_ToCenti(MS_XY_Y_MAX) % 100L) / 10L));
+                    (long)MS_XY_X_MAX, (long)(Debug_Abs(Debug_ToCenti(MS_XY_X_MAX) % 100L) / 10L),
+                    (long)MS_XY_Y_MAX, (long)(Debug_Abs(Debug_ToCenti(MS_XY_Y_MAX) % 100L) / 10L));
                 break;
             }
             if (MotionSys_XY_IsBusy())
@@ -3264,12 +3172,12 @@ sg_step:
             {
                 float act_x = 0.0f, act_y = 0.0f;
                 MotionSys_XY_GetActualPos(&act_x, &act_y);
-                long cx = FMT_ToCenti(act_x);
-                long cy = FMT_ToCenti(act_y);
+                long cx = Debug_ToCenti(act_x);
+                long cy = Debug_ToCenti(act_y);
                 UART_Port_Printf(&uart1_port,
                     "[full_motion] [PASS] Step 2/12: XY arrived at max, act=(%ld.%02ld, %ld.%02ld) mm\r\n",
-                    cx / 100L, FMT_Abs(cx % 100L),
-                    cy / 100L, FMT_Abs(cy % 100L));
+                    cx / 100L, Debug_Abs(cx % 100L),
+                    cy / 100L, Debug_Abs(cy % 100L));
             }
             s_fmt_pass++;
             s_fmt_sent  = 0U;
@@ -3413,12 +3321,12 @@ sg_step:
             {
                 float act_x = 0.0f, act_y = 0.0f;
                 MotionSys_XY_GetActualPos(&act_x, &act_y);
-                long cx = FMT_ToCenti(act_x);
-                long cy = FMT_ToCenti(act_y);
+                long cx = Debug_ToCenti(act_x);
+                long cy = Debug_ToCenti(act_y);
                 UART_Port_Printf(&uart1_port,
                     "[full_motion] [PASS] Step 7/12: XY at origin, act=(%ld.%02ld, %ld.%02ld) mm\r\n",
-                    cx / 100L, FMT_Abs(cx % 100L),
-                    cy / 100L, FMT_Abs(cy % 100L));
+                    cx / 100L, Debug_Abs(cx % 100L),
+                    cy / 100L, Debug_Abs(cy % 100L));
             }
             s_fmt_pass++;
             s_fmt_sent  = 0U;
@@ -3443,10 +3351,10 @@ sg_step:
                 s_fmt_tick = now;
                 {
                     float tgt = Storage_GetTargetAngle();
-                    long dt = FMT_ToCenti(tgt);
+                    long dt = Debug_ToCenti(tgt);
                     UART_Port_Printf(&uart1_port,
                         "[full_motion] Step 8/12: Storage rotating to slot %u (target %ld.%02ld deg)...\r\n",
-                        (unsigned)s_fmt_slot, dt / 100L, FMT_Abs(dt % 100L));
+                        (unsigned)s_fmt_slot, dt / 100L, Debug_Abs(dt % 100L));
                 }
                 break;
             }
@@ -3482,10 +3390,10 @@ sg_step:
             }
             {
                 float act_ang = Storage_GetActualAngle();
-                long da = FMT_ToCenti(act_ang);
+                long da = Debug_ToCenti(act_ang);
                 UART_Port_Printf(&uart1_port,
                     "[full_motion] [PASS] Step 8/12: Storage at slot %u, angle=%ld.%02ld deg\r\n",
-                    (unsigned)s_fmt_slot, da / 100L, FMT_Abs(da % 100L));
+                    (unsigned)s_fmt_slot, da / 100L, Debug_Abs(da % 100L));
             }
             s_fmt_pass++;
             s_fmt_sent  = 0U;
