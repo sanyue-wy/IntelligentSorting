@@ -8,8 +8,9 @@
 #include <string.h>
 #include "debug_shared.h"
 #include "drv_uart_debug.h"
-#include "drv_usb_debug.h"
+#include "vofa_debug.h"
 #include "drv_can_debug.h"
+#include "drv_usb_debug.h"
 
 
 /*==============================================================================
@@ -32,10 +33,6 @@
 
 
 //数据结构区域
-#if vofa_debug==1
-static PID_Controller_t s_vofa_pid;   /* 速度环测试实例 */
-static float s_vofa_speed_target = 0; /* VOFA 命令 Spe 写入这里 */
-#endif
 
 #if stepmotor_debug==1
 #define ZDT_TEST_ADDR  1     /* 被测步进电机地址, 按实际改 */
@@ -915,12 +912,7 @@ void debug_init(void)
 
     USB_Debug_Init();
 
-#if vofa_debug==1
-    Vofa_Init(&vofa, &uart1_port);            /* 接管 USART1 接收(与 uart_debug 互斥) */
-    PID_Init(&s_vofa_pid, 1.0f, 0.0f, 0.0f, 1000.0f, 0.0f, 0.001f);
-    Vofa_BindSpeedPid(&vofa, &s_vofa_pid, &s_vofa_speed_target, &s_vofa_pid.MaxOut);
-    UART_Port_Printf(&uart1_port, "[vofa] init ok, try 'Spe=10!'\r\n");
-#endif
+    Vofa_Debug_Init();
 
 #if stepmotor_debug==1
     StepMotor_Init(ZDT_TEST_MOTOR, ZDT_TEST_ADDR, SM_TYPE_18DEG, ZDT_MICROSTEP);
@@ -1112,19 +1104,7 @@ void debug_run(void)
     UART_Debug_Run(now);
     CAN_Debug_Run(now);
     USB_Debug_Run(now);
-#if vofa_debug==1
-    {
-        static uint32_t s_last = 0;
-        if (now - s_last >= 50U) /* 20Hz 波形, 与 VOFA_TX_PERIOD_MS 一致 */
-        {
-            s_last = now;
-            float wave = (float)(TIM_Timer_GetIrqCount(&tim7_timer) % 1000U); /* 锯齿波 0~999 */
-            float ch[4] = {wave, s_vofa_speed_target, s_vofa_pid.Kp, s_vofa_pid.Output};
-            Vofa_SendFloats(&vofa, ch, 4);                /* VOFA+ 设成 justfloat 接收 */
-        }
-    }
-#endif
-
+    Vofa_Debug_Run(now);
 #if stepmotor_debug==1
     /* StepMotor_Run 已按 STEP_CTRL_PERIOD(3ms) 订阅到 TIM7 中断节拍
        (debug_init 里注册), 这里只跑测试状态机 */
