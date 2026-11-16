@@ -51,6 +51,7 @@ static uint16_t s_ht_seq;                /* 下行 SEQ(单调递增) */
 static void HostTest_Send(uint8_t flags, int32_t x_um, int32_t y_um,
                           uint8_t grip_cmd, const char *tag);
 
+/* 首次运动诊断行(两种模式共用): CAN 邮箱/ESR + A/B 电机 F1(QPos)应答状态 */
 static void HostComm_PrintDiag(void)
 {
   static uint8_t s_printed;
