@@ -45,8 +45,8 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
-    User/Middleware/Driver/drv_can.c
-    User/Middleware/Driver/drv_usb.c
+    User/Middleware/Driver/CAN/drv_can.c
+    User/Middleware/Driver/USB/drv_usb.c
     User/Middleware/Algorithm/Controller/pid.c
     User/Middleware/Algorithm/Controller/td.c
     User/Device/Tool/Debug_vofa/vofa.c
@@ -54,8 +54,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/Device/StepMotor/stepmotor.c
     User/Device/DJ_Motor/dji_3508.c
     User/Device/servo/servo.c
-     User/Middleware/Driver/drv_uart.c
-    User/Middleware/Driver/drv_pwm.c
+     User/Middleware/Driver/UART/drv_uart.c
+    User/Middleware/Driver/PWM/drv_pwm.c
     User/APP/app.c
     User/APP/debug.c
     User/APP/task_it.c
@@ -65,13 +65,17 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/Module/StorageTray/storage.c
     User/Module/Tray/tray.c
     User/Module/MessageCenter/messagecenter.c
-   User/Middleware/Driver/drv_tim.c
+   User/Middleware/Driver/TIM/drv_tim.c
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
-    User/Middleware/Driver
+    User/Middleware/Driver/CAN
+    User/Middleware/Driver/UART
+    User/Middleware/Driver/USB
+    User/Middleware/Driver/TIM
+    User/Middleware/Driver/PWM
     User/Middleware/Algorithm/Controller
     User/Device/Tool/Debug_vofa
     User/Device/StepMotor
