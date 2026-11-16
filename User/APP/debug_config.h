@@ -2,7 +2,7 @@
 #define __DEBUG_CONFIG_H__
 
 /*==============================================================================
- * 分层检测: 从底层往上一步步来, 每次只把 debug.h 里对应宏改成 1,
+ * 分层检测: 从底层往上一步步来, 每次只把 debug_config.h 里对应宏改成 1,
  * 观察 USART1(115200) 打印的 [PASS]/[FAIL] 与统计数据。
  *
  *   第1层 uart_debug      USART1 收发自检 + 手动回显
@@ -42,12 +42,24 @@
  ******************************************************************************
  */
 
+#ifndef uart_debug
 #define uart_debug  0
+#endif
+#ifndef can_debug
 #define can_debug  0
+#endif
+#ifndef usb_debug
 #define usb_debug  0
+#endif
+#ifndef vofa_debug
 #define vofa_debug  0
+#endif
+#ifndef stepmotor_debug
 #define stepmotor_debug  0
+#endif
+#ifndef dji_motor_debug
 #define dji_motor_debug  0
+#endif
 /* 6.1. dji_vofa_mode DJI 3508 VOFA+ PID 在线调参总开关(电机会转!)
         总开关 + 分支合一: 0 = 整层关闭; 1 = SPEED 调速度环; 2 = ANGLE 调位置环。
         - SPEED 模式(1): 只调速度环 PID_Speed
@@ -63,24 +75,40 @@
         配套: VOFA+ 数据引擎选 JustFloat(每帧 6 个小端浮点 + 帧尾 00 00 80 7F)。
         与 uart_debug/vofa_debug(同占串口)及 dji_motor_debug/storage_debug/
         host_debug/full_motion_debug 互斥 */
+#ifndef dji_vofa_mode
 #define dji_vofa_mode  0   /* 0=关闭本层 / 1=SPEED 调速度环 / 2=ANGLE 调位置环 */
+#endif
+#ifndef dji_vofa_debug
 #define dji_vofa_debug  (dji_vofa_mode > 0)
+#endif
 /* dji_vofa_mode == 1 时才算速度环模式(否则位置环模式) */
+#ifndef dji_vofa_speed
 #define dji_vofa_speed  (dji_vofa_mode == 1)
+#endif
+#ifndef servo_debug
 #define servo_debug  0
+#endif
+#ifndef msgcenter_debug
 #define msgcenter_debug  0
+#endif
 /* 8. motion_debug    CoreXY 运动系统(电机会动! 8 条单腿 + 正方形循环)
       注意: 与 stepmotor_debug(双主控)、host_debug(双指挥)互斥 */
+#ifndef motion_debug
 #define motion_debug  0
+#endif
 /* 9. host_debug      上位机通讯(32B 帧协议, USB CDC; 电机会动!)
       Init 内含 MotionSys_XY_Init + Grip_Init(夹爪) + USB_Init 绑定;
       与 motion_debug / usb_debug(回显抢占回调) / servo_debug / grip_debug
       (重复 Init 同一夹爪, 双指挥)互斥 */
+#ifndef host_debug
 #define host_debug  0
+#endif
 /* 10. grip_debug     夹爪机构(双舵机: 舵机1 Z 轴升降 + 舵机2 开合; 舵机会动!)
       每步下发后核对模块回报角度/状态 + 该通道 CCR 回读脉宽, 轮末 [PASS]/[FAIL];
       与 host_debug(双指挥夹爪)/servo_debug(重复 Init)互斥 */
+#ifndef grip_debug
 #define grip_debug  0
+#endif
 /* 11. storage_debug  旋转储物盘(3508 直驱, 6 格 × 60°; 电机会转!)
       流程: 等 CAN 反馈 -> 逐格 0~5 转位(核对到达槽位/角度误差/最短路径)
       -> 反向逐格回绕 -> 越界/未 Init 拒绝核对 -> 轮末 [PASS]/[FAIL]。
@@ -88,23 +116,52 @@
       与 host_debug 互斥(host 的协议里没有槽位字段, 无法指挥储物盘, 且
       主机联调时盘不应自转)。
       注意: 测试会让盘整圈转动, 先确认盘面/走线不受限! */
+#ifndef storage_debug
 #define storage_debug  1
+#endif
 /* 12. tray_debug     旋转托盘(单舵机, TIM1_CH3/PE13; 舵机会动!)
       流程: 回 home -> 0~270° 逐点扫描(每点核对回报角度 + CH3 CCR 回读脉宽
       + 忙碌标志) -> 越界钳位/相对转动核对 -> 轮末 [PASS]/[FAIL]。
       与 servo_debug 部分重叠(都动 CH1~CH3, 本层只驱动 CH3), 与 grip_debug
       可共存(不同通道), 但都开时 USART1 打印会交错。
       注意: 托盘会整程转动, 先确认托盘上无遮挡/不受限! */
+#ifndef tray_debug
 #define tray_debug  0
+#endif
 /* 14. full_motion_debug 全程运动检测(综合机构联合自检: 托盘 + CoreXY + 夹爪 + 储物盘)
       流程: 托盘转动 -> XY从(0,0)移至最大位 -> Z下降到最大 -> 夹爪张开 ->
       夹爪闭合 -> Z上升 -> XY回原点 -> 储物盒转动 -> Z下降到最大 ->
       夹爪张开 -> 夹爪闭合 -> Z上升 -> 轮末汇总, 循环执行。
       与 host_debug/motion_debug/storage_debug/tray_debug/grip_debug 互斥 */
+#ifndef full_motion_debug
 #define full_motion_debug  0
+#endif
 
 /* 辅助开关: 1=CAN 片上环回自检(自发自收, 不经过收发器/总线/电机, 测固件不测硬件)
    通过判据: tx 持续增长 + rx 收到自己发的帧(如 id=0x001 dlc=3 [01 36 6B]) */
+#ifndef can_loopback
 #define can_loopback  0
+#endif
+
+/* ---- 互斥检查: 同占外设/双指挥的组合在编译期直接报错 --------------------- */
+#if ((motion_debug==1) && (host_debug==1)) || ((motion_debug==1) && (stepmotor_debug==1))     || ((host_debug==1) && (stepmotor_debug==1))
+#error "motion_debug / host_debug / stepmotor_debug are mutually exclusive: dual controllers"
+#endif
+
+#if (storage_debug==1) && (dji_motor_debug==1)
+#error "storage_debug and dji_motor_debug both drive 0x200 current frames (mutually exclusive)"
+#endif
+
+#if ((grip_debug==1) && (host_debug==1)) || ((grip_debug==1) && (servo_debug==1))     || ((host_debug==1) && (servo_debug==1))
+#error "grip_debug / host_debug / servo_debug are mutually exclusive: duplicate Servo_Init or dual control"
+#endif
+
+#if (usb_debug==1) && (host_debug==1)
+#error "usb_debug and host_debug both own the USB CDC callback (mutually exclusive)"
+#endif
+
+#if (vofa_debug==1) && (uart_debug==1)
+#error "vofa_debug and uart_debug share USART1 (mutually exclusive)"
+#endif
 
 #endif /* __DEBUG_CONFIG_H__ */

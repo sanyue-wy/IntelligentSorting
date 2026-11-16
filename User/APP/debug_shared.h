@@ -60,6 +60,24 @@ static inline uint32_t Debug_ExpPulseUs(uint16_t deg)
                     ((int32_t)deg * ((int32_t)SERVO_MAX_US - (int32_t)SERVO_MIN_US)) /
                     SERVO_ANGLE_270_MAX);
 }
+
+/* 读回脉宽并与期望值核对: 供 servo/grip/tray 三层共用。
+   exp_us/act_us 可为 NULL; 返回 1=在 ±DEBUG_SERVO_PULSE_TOL_US 内。 */
+static inline uint8_t Debug_PulseCheck(uint32_t hw_ch, uint16_t deg,
+                                       uint32_t *exp_us, uint32_t *act_us)
+{
+  uint32_t exp  = Debug_ExpPulseUs(deg);
+  uint32_t act  = Debug_ReadPulseUs(hw_ch);
+  int32_t  diff = (int32_t)act - (int32_t)exp;
+
+  if (diff < 0)
+  {
+    diff = -diff;
+  }
+  if (exp_us != 0) { *exp_us = exp; }
+  if (act_us != 0) { *act_us = act; }
+  return (diff <= (int32_t)DEBUG_SERVO_PULSE_TOL_US) ? 1U : 0U;
+}
 #endif
 
 #if (grip_debug==1) || (storage_debug==1) || (tray_debug==1)

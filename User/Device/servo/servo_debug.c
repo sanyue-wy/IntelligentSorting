@@ -53,16 +53,11 @@ static void Debug_ServoSetAndCheck(int16_t angle)
   for (uint8_t i = 0; i < 3U; i++)
   {
     uint32_t actual;
-    int32_t  diff;
+    uint8_t  ok;
 
     Servo_SetAngle_270(s_sv_ch[i], angle);
-    actual = Debug_ReadPulseUs(s_sv_ch[i]);
-    diff   = (int32_t)actual - expected;
-    if (diff < 0)
-    {
-      diff = -diff;
-    }
-    if (diff > (int32_t)DEBUG_SERVO_PULSE_TOL_US)
+    ok = Debug_PulseCheck(s_sv_ch[i], (uint16_t)clamped, 0, &actual);
+    if (!ok)
     {
       bad++;
       UART_Port_Printf(&uart1_port,

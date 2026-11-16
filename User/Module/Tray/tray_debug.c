@@ -68,16 +68,10 @@ static void     TrayTest_Report(const char *tag, uint8_t ok);
   */
 static uint8_t Debug_TrayPulseOk(const char *tag, uint16_t deg)
 {
-  uint32_t exp  = Debug_ExpPulseUs(deg);
-  uint32_t act  = Debug_ReadPulseUs(Servo_GetHwChannel((ServoChannel_e)TRAY_SERVO_CH));
-  int32_t  diff = (int32_t)act - (int32_t)exp;
-  uint8_t  ok;
+  uint32_t exp;
+  uint32_t act;
+  uint8_t  ok = Debug_PulseCheck(Servo_GetHwChannel((ServoChannel_e)TRAY_SERVO_CH), deg, &exp, &act);
 
-  if (diff < 0)
-  {
-    diff = -diff;
-  }
-  ok = (diff <= (int32_t)DEBUG_SERVO_PULSE_TOL_US) ? 1U : 0U;
   if (!ok)
   {
     UART_Port_Printf(&uart1_port,
