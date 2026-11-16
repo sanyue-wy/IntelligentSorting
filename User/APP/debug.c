@@ -8,6 +8,7 @@
 #include <string.h>
 #include "debug_shared.h"
 #include "drv_uart_debug.h"
+#include "drv_can_debug.h"
 
 
 /*==============================================================================
@@ -921,9 +922,7 @@ void debug_init(void)
 #endif
 #endif
 
-#if can_debug==1 || stepmotor_debug==1 || dji_motor_debug==1
-    can1_bus.on_rx = Debug_CanRxCallback;     /* 挂兜底回调, 收任意帧都缓存 */
-#endif
+    CAN_Debug_Init();
 
     UART_Debug_Init();
 
@@ -1129,38 +1128,7 @@ void debug_run(void)
 #endif
 
     UART_Debug_Run(now);
-
-#if can_debug==1
-    {
-        static uint8_t s_counter = 0;
-        static uint32_t s_last = 0;
-        uint8_t frame[8];
-        if (now - s_last >= 1000U)
-        {
-            s_last = now;
-            s_counter++;
-            for (uint8_t i = 0; i < 8U; i++) { frame[i] = s_counter; }
-            if (CAN_Bus_Send(&can1_bus, 0x123U, frame, 8U) != 0U)
-            {
-                UART_Port_Printf(&uart1_port, "[can] [FAIL] tx failed (bus off? mail full?)\r\n");
-            }
-            /* 无负载时 bus_error 会涨: CAN 需要 120R 终端电阻或至少一个节点 */
-            /* free: 空邮箱数 —— 持续 0 且 txerr 暴涨 = 发不出去(无 ACK);
-               free 正常且 tx 持续涨 = 发成功, rx=0 则问题在接收侧 */
-            UART_Port_Printf(&uart1_port,
-                             "[can] tx=%lu rx=%lu txerr=%lu buserr=%lu free=%lu esr=0x%08lX | last: id=0x%03X dlc=%u [%02X %02X %02X %02X]\r\n",
-                             (unsigned long)can1_bus.stats.tx_count,
-                             (unsigned long)can1_bus.stats.rx_count,
-                             (unsigned long)can1_bus.stats.tx_error,
-                             (unsigned long)can1_bus.stats.bus_error,
-                             (unsigned long)HAL_CAN_GetTxMailboxesFreeLevel(can1_bus.hcan),
-                             (unsigned long)can1_bus.hcan->Instance->ESR,
-                             s_can_rx.id, s_can_rx.dlc,
-                             s_can_rx.data[0], s_can_rx.data[1], s_can_rx.data[2], s_can_rx.data[3]);
-        }
-    }
-#endif
-
+    CAN_Debug_Run(now);
 #if usb_debug==1
     {
         static uint32_t s_last = 0;

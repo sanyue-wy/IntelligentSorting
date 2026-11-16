@@ -21,6 +21,12 @@ void CAN_Debug_Init(void);
 static inline void CAN_Debug_Init(void) {}
 #endif
 
+#if can_debug == 1
+void CAN_Debug_Run(uint32_t now);
+#else
+static inline void CAN_Debug_Run(uint32_t now) { (void)now; }
+#endif
+
 #if can_loopback == 1
 void CAN_Debug_LoopbackInit(void);
 #else
