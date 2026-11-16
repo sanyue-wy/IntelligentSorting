@@ -48,8 +48,10 @@ static uint32_t s_ht_round;              /* 轮次(也做 TASK_ID 低字节) */
 static uint16_t s_ht_seq;                /* 下行 SEQ(单调递增) */
 #endif
 
+#if host_debug==1 && HT_AUTO_TEST==1
 static void HostTest_Send(uint8_t flags, int32_t x_um, int32_t y_um,
                           uint8_t grip_cmd, const char *tag);
+#endif
 
 /* 首次运动诊断行(两种模式共用): CAN 邮箱/ESR + A/B 电机 F1(QPos)应答状态 */
 static void HostComm_PrintDiag(void)
@@ -74,6 +76,7 @@ static void HostComm_PrintDiag(void)
                    (unsigned)d.f1_status[1], (unsigned long)d.f1_count[1], (unsigned)d.no_rx[1]);
 }
 
+#if host_debug==1 && HT_AUTO_TEST==1
 /**
   * @brief  组一帧下行命令并经 USB 发出(模拟上位机)
   * @note   小端布局与 host_comm.h 协议一致; RESERVED[10] 填 0(代替 CRC);
@@ -117,6 +120,7 @@ static void HostTest_Send(uint8_t flags, int32_t x_um, int32_t y_um,
   s_ht_seq++;
   UART_Port_Printf(&uart1_port, "[host] TX seq=%u %s\r\n", (unsigned)s_ht_seq, tag);
 }
+#endif
 
 void HostComm_Debug_Init(void)
 {
