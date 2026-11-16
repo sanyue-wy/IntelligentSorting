@@ -66,6 +66,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/Device/servo/servo_debug.c
     User/Module/Tray/tray_debug.c
     User/Module/StorageTray/storage_debug.c
+    User/Module/Grip/grip_debug.c
     User/APP/debug.c
     User/APP/task_it.c
     User/Module/Motion_SYS_XY/motion_sys_XY.c
