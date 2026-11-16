@@ -7,10 +7,10 @@
 #include "task_it.h"
 #include <string.h>
 #include "debug_shared.h"
-#include "vofa_debug.h"
 #include "drv_usb_debug.h"
-#include "drv_can_debug.h"
 #include "stepmotor_debug.h"
+#include "drv_can_debug.h"
+#include "vofa_debug.h"
 #include "drv_uart_debug.h"
 #include "dji_3508_debug.h"
 
@@ -39,90 +39,6 @@
 
 
 
-#if dji_vofa_debug==1
-/* ---- 第6.1层 dji_vofa_debug: DJI 3508 VOFA+ PID 在线调参(两分支) ----
-   通过 USART1(115200) 对接 VOFA+, 波形一律走 JustFloat 二进制帧
-   (6 个小端浮点 + 帧尾 00 00 80 7F), VOFA+ 数据引擎必须选 JustFloat。
-
-   dji_vofa_mode == 1: SPEED 模式, 只调速度环 PID_Speed
-     绑定: P1/I1/D1 -> PID_Speed.Kp/Ki/Kd; Spe -> setSpeed(r/min);
-           MAX -> PID_Speed.MaxOut(限流 mA); GO!/STP! -> 运行/停机
-     波形: 目标转速 / 实际转速 / 电流指令 / 电流反馈 / 母线电压 / 电机温度
-     注意: 速度环直接满额输出电流, 电机是自由转动,
-           务必先 MAX=1000! 再小 Spe 试探, 调参前卸掉负载。
-
-   dji_vofa_mode == 2: ANGLE 模式, 只调角度环 PID_Angle.pid
-     绑定: P2/I2/D2 -> PID_Angle.pid.Kp/Ki/Kd; Ang -> setAngle(deg);
-           MAX -> PID_Angle.max_out(限速 r/min, 即角度环输出上限); GO!/STP!
-     波形: 目标角度 / 实际角度 / 角度环输出(限速) / 实际转速 / 电流指令 / 角误差
-     注意: 角度环内层仍走默认 PID_SpeedOfAngle(未经调参), 高速阶跃可能顶电流;
-           建议先 MAX=2000! 再逐步加大角度步长。
-
-   两种模式每次只绑定一个环: 另一侧的命令只更新 vofa.para 暂存, 不会推到电机,
-   避免调外环时误改内环增益。停机统一走 GO!/STP!: 目标清零 + 切 SPEED_MODE,
-   电流归零, 电机安全停转(见 Debug_VofaRelease)。
-*/
-#define DJ_VF_TEST_MOTOR       (&DJ_Motor3508[0]) /* 被测电机实例(默认1号电机) */
-#define DJ_VF_TEST_ID          1                  /* 电机编号 1~4 */
-#define DJ_VF_WAVE_PERIOD_MS   20U                /* 波形帧周期(ms), 50Hz */
-#define DJ_VF_STEP_PERIOD_MS   3000U              /* 自动阶跃翻转周期(ms) */
-#define DJ_VF_SPEED_MODE      dji_vofa_speed      /* 1=SPEED 只调速度环 / 0=ANGLE 只调角度环 */
-
-/* SPEED 模式的初值与上限: 速度环直接出电流, 默认值保守 */
-#define DJ_VF_SPEED_TGT       300.0f             /* Spe 默认目标(r/min) */
-#define DJ_VF_SPEED_MAXOUT    1000.0f            /* MAX 默认限流(mA), 先小后大 */
-/* ANGLE 模式的初值与上限 */
-#define DJ_VF_ANGLE_DEFAULT   0.0f               /* Ang 默认目标(deg) */
-#define DJ_VF_ANGLE_MAXOUT    5000.0f            /* MAX 默认限速(r/min) */
-
-/* 自动阶跃(可选, 1=开): 周期发默认阶跃幅值, 不用手点 Ang */
-#define DJ_VF_AUTO_STEP       0                  /* ANGLE 模式: 0<->DJ_VF_STEP_DEG 交替 */
-#define DJ_VF_AUTO_STEP_SPEED 0                  /* SPEED 模式: 0<->DJ_VF_SPEED_TGT 交替 */
-#define DJ_VF_STEP_DEG        360.0f             /* 自动阶跃角度幅值(deg) */
-
-typedef enum {
-    DJ_VF_WAIT_FB = 0, /* 等待首帧反馈建立(验证 CAN 通信) */
-    DJ_VF_STOP,        /* 收到 STP!: 已停机, 目标清零, 等 GO! 恢复 */
-    DJ_VF_RUNNING      /* 闭环就绪, 调参运行中 */
-} DjiVofaState_t;
-
-static DjiVofaState_t s_djvf_state = DJ_VF_WAIT_FB;
-static uint32_t s_djvf_tick = 0;
-static uint32_t s_djvf_wave_tick = 0;
-static uint32_t s_djvf_step_tick = 0;
-static uint8_t  s_djvf_step_flag = 0;
-static uint8_t  s_djvf_report_done = 0U;
-
-/* newlib-nano 未链 _printf_float, %f 打印为空串 —— 所有调参日志走定点整数.
-   把浮点放大 100 倍取整(xx.xx), 负数四舍五入而不是直接截断 */
-static inline long DJVF_F2x100(float v)
-{
-    return (long)((v >= 0.0f) ? (v * 100.0f + 0.5f) : (v * 100.0f - 0.5f));
-}
-
-/* 停机动作: 目标清零 + 切 SPEED_MODE + 目标转速 0 -> 电流闭环回 0
-   必须切 SPEED_MODE, 否则 ANGLE_MODE 下 setAngle 停在旧目标会继续顶电流 */
-static void Debug_VofaRelease(void)
-{
-    DJ_VF_TEST_MOTOR->setSpeed = 0.0f;
-    DJ_VF_TEST_MOTOR->setAngle = 0.0f;
-    DJ_VF_TEST_MOTOR->mode     = SPEED_MODE;
-}
-
-/* 启动动作: 按模式重新下发目标, 并把停机期间积累的积分清掉 */
-static void Debug_VofaResume(void)
-{
-#if DJ_VF_SPEED_MODE==0
-    DJ_SetAngle(DJ_VF_TEST_MOTOR, vofa.para.angle_target, DJ_VF_TEST_MOTOR->PID_Angle.max_out);
-#else
-    DJ_SetSpeed(DJ_VF_TEST_MOTOR, vofa.para.speed_target);
-#endif
-    /* 停机期间误差持续存在, 积分项会一直涨, 恢复瞬间猛踢 */
-    PID_Reset_Integral(&DJ_VF_TEST_MOTOR->PID_Angle.pid);
-    PID_Reset_Integral(&DJ_VF_TEST_MOTOR->PID_SpeedOfAngle);
-    PID_Reset_Integral(&DJ_VF_TEST_MOTOR->PID_Speed);
-}
-#endif
 
 #if servo_debug==1
 /* ---- 第7层 servo_debug: 舵机 0~270° 扫描, 回读 CCR 核对脉宽 ----
@@ -848,59 +764,7 @@ void debug_init(void)
 
     DJ_Debug_Init();
 
-#if dji_vofa_debug==1
-    /* 1. 初始化 VOFA+: 接管 USART1 进行波形输出与参数解析 (波特率 115200) */
-    Vofa_Init(&vofa, &uart1_port);
-
-    /* 2. 注册并初始化 DJI 3508 电机 (1号电机, PID_METHOD 串级控制;
-          DJ_MotorRun 统一由 FreeRTOS MotorCtrlTask 3ms 调度) */
-    DJ_Init(DJ_VF_TEST_MOTOR, DJ_VF_TEST_ID, M3508, PID_METHOD);
-
-    /* 3. 绑定 VOFA 调参参数 —— 关键: 一次只绑定一个环(绑定函数内部会解绑另一侧),
-          所以速度分支的 P2/I2/D2、角度分支的 P1/I1/D1 都只会写进 vofa.para 暂存,
-          不会误改电机上正在跑的另一个环。 */
-#if DJ_VF_SPEED_MODE==0
-    /* ANGLE 模式(只调位置环): MAX -> PID_Angle.max_out(角度环输出限速 r/min) */
-    DJ_VF_TEST_MOTOR->PID_Angle.max_out = DJ_VF_ANGLE_MAXOUT;
-    vofa.para.limit = DJ_VF_ANGLE_MAXOUT;
-    vofa.para.angle_target = DJ_VF_ANGLE_DEFAULT;
-    Vofa_BindPositionPid(&vofa, &DJ_VF_TEST_MOTOR->PID_Angle.pid,
-                         &DJ_VF_TEST_MOTOR->setAngle,
-                         &DJ_VF_TEST_MOTOR->PID_Angle.max_out);
-    UART_Port_Printf(&uart1_port,
-                     "[dji_vofa] ANGLE mode(id=%u): P2/I2/D2 + Ang=deg + MAX=r/min, GO!/STP!\r\n"
-                     "[dji_vofa] VOFA+ data engine MUST be JustFloat(6ch) @115200\r\n",
-                     DJ_VF_TEST_ID);
-#else
-    /* SPEED 模式(只调速度环): MAX -> PID_Speed.MaxOut(输出限流 mA) */
-    DJ_VF_TEST_MOTOR->PID_Speed.MaxOut = DJ_VF_SPEED_MAXOUT;
-    vofa.para.limit = DJ_VF_SPEED_MAXOUT;
-    vofa.para.speed_target = DJ_VF_SPEED_TGT;
-    Vofa_BindSpeedPid(&vofa, &DJ_VF_TEST_MOTOR->PID_Speed,
-                      &DJ_VF_TEST_MOTOR->setSpeed,
-                      &DJ_VF_TEST_MOTOR->PID_Speed.MaxOut);
-    UART_Port_Printf(&uart1_port,
-                     "[dji_vofa] SPEED mode(id=%u): P1/I1/D1 + Spe=r/min + MAX=mA, GO!/STP!\r\n"
-                     "[dji_vofa] VOFA+ data engine MUST be JustFloat(6ch) @115200\r\n"
-                     "[dji_vofa] CAUTION: speed loop drives current directly, unload before tuning\r\n",
-                     DJ_VF_TEST_ID);
-#endif
-    /* 初始增益已由绑定函数从 PID 对象回填到 vofa.para, 这里不重复覆盖 */
-
-    /* 4. 上电默认停机: 电机在收到 GO! 之前不发电流(调参安全默认) */
-    vofa.para.run_flag = 0.0f;
-    Debug_VofaRelease();
-
-    s_djvf_state = DJ_VF_STOP;
-    s_djvf_tick  = HAL_GetTick();
-    s_djvf_wave_tick = s_djvf_tick;
-    s_djvf_step_tick = s_djvf_tick;
-    s_djvf_step_flag = 0U;
-    s_djvf_report_done = 0U;
-    UART_Port_Printf(&uart1_port,
-                     "[dji_vofa] init ok, wait feedback id=0x%03X ... (idle, send GO! to run)\r\n",
-                     0x200U + DJ_VF_TEST_ID);
-#endif
+    DJVofa_Debug_Init();
 
 #if servo_debug==1
     /* TIM1 CH1~CH3 PWM 启动(debug_init 在 MX_TIM1_Init 之后调用, 时序满足) */
@@ -1011,152 +875,7 @@ void debug_run(void)
     Vofa_Debug_Run(now);
     StepMotor_Debug_Run(now);
     DJ_Debug_Run(now);
-#if dji_vofa_debug==1
-    /* ---- 第6.1层 dji_vofa_debug: DJI 3508 VOFA+ PID 在线调参状态机 ----
-       DJ_MotorRun 已经在 FreeRTOS MotorCtrlTask 任务中按 3ms 硬实时周期进行
-       串级 PID 运算(ANGLE_MODE: 角度环 -> 速度内环 -> 电流; SPEED_MODE: 速度环 -> 电流)。
-       debug_run 这里负责:
-         1. 等待首帧 CAN 反馈建立, 打一次就绪横幅;
-         2. 常态停机, 收到 GO! 才按当前模式重新下发目标并进闭环;
-         3. 50Hz (20ms) 周期上报 6 通道浮点波形(JustFloat 二进制帧);
-         4. 可选自动阶跃(若开启 DJ_VF_AUTO_STEP / DJ_VF_AUTO_STEP_SPEED)。
-
-       分支差异(dji_vofa_mode):
-         =1 SPEED: Spe=目标转速, MAX=限流, 波形=转速/电流四件套
-         =2 ANGLE: Ang=目标角度, MAX=限速, 波形=角度/角误差 + 转速/电流
-         =0 整层不编译(debug_init/debug_run 里不生成任何调参代码)
-       注意 newlib-nano 未链 _printf_float, 所有打印走定点整数, 不用 %f。
-    */
-    /* 停机/运行切换: run_flag 由 ISR 里的命令解析写(0/1), 单调阈值防止抖动 */
-    if (s_djvf_state != DJ_VF_WAIT_FB)
-    {
-        if ((vofa.para.run_flag >= 0.5f) && s_djvf_state == DJ_VF_STOP)
-        {
-            Debug_VofaResume();
-            s_djvf_state = DJ_VF_RUNNING;
-            s_djvf_tick = now;
-#if DJ_VF_SPEED_MODE==0
-            UART_Port_Printf(&uart1_port,
-                             "[dji_vofa] RUN (angle): tgt=%ld.%02ld deg | P2=%ld.%02ld I2=%ld.%02ld D2=%ld.%02ld | MAX=%ld rpm\r\n",
-                             (long)vofa.para.angle_target, DJVF_F2x100(vofa.para.angle_target) % 100L,
-                             (long)vofa.para.position_kp, DJVF_F2x100(vofa.para.position_kp) % 100L,
-                             (long)vofa.para.position_ki, DJVF_F2x100(vofa.para.position_ki) % 100L,
-                             (long)vofa.para.position_kd, DJVF_F2x100(vofa.para.position_kd) % 100L,
-                             (long)vofa.para.limit);
-#else
-            UART_Port_Printf(&uart1_port,
-                             "[dji_vofa] RUN (speed): tgt=%ld r/min | P1=%ld.%02ld I1=%ld.%02ld D1=%ld.%02ld | MAX=%ld mA\r\n",
-                             (long)vofa.para.speed_target,
-                             (long)vofa.para.speed_kp, DJVF_F2x100(vofa.para.speed_kp) % 100L,
-                             (long)vofa.para.speed_ki, DJVF_F2x100(vofa.para.speed_ki) % 100L,
-                             (long)vofa.para.speed_kd, DJVF_F2x100(vofa.para.speed_kd) % 100L,
-                             (long)vofa.para.limit);
-#endif
-        }
-        else if ((vofa.para.run_flag < 0.5f) && s_djvf_state == DJ_VF_RUNNING)
-        {
-            Debug_VofaRelease();
-            s_djvf_state = DJ_VF_STOP;
-            s_djvf_tick = now;
-            UART_Port_Printf(&uart1_port, "[dji_vofa] STOP (target cleared, current zeroed)\r\n");
-        }
-    }
-
-    switch (s_djvf_state)
-    {
-        case DJ_VF_WAIT_FB:
-            /* 等待首帧反馈到达 (验证 CAN1 接收 0x200+DJ_VF_TEST_ID 正常) */
-            if (DJ_VF_TEST_MOTOR->rx_once)
-            {
-                DJ_ClearAngle(DJ_VF_TEST_MOTOR); /* 上电位姿定为 0deg 参考 */
-                s_djvf_state = DJ_VF_STOP;
-                s_djvf_tick  = now;
-                s_djvf_wave_tick = now;
-                s_djvf_report_done = 1U;
-                UART_Port_Printf(&uart1_port,
-                                 "[dji_vofa] [PASS] fb ok (enc=%u spd=%d), idle=0deg ref.\r\n"
-                                 "[dji_vofa] send GO! to run, STP! to stop; see header for cmds.\r\n",
-                                 DJ_VF_TEST_MOTOR->angle, (int)DJ_VF_TEST_MOTOR->speed);
-            }
-            else if (now - s_djvf_tick >= 3000U)
-            {
-                s_djvf_tick = now;
-                UART_Port_Printf(&uart1_port,
-                                 "[dji_vofa] [FAIL] no fb in 3s (can_rx=%lu buserr=%lu esr=0x%08lX)\r\n",
-                                 (unsigned long)can1_bus.stats.rx_count,
-                                 (unsigned long)can1_bus.stats.bus_error,
-                                 (unsigned long)can1_bus.hcan->Instance->ESR);
-            }
-            break;
-
-        case DJ_VF_STOP:
-            /* 已停机: 不做自动阶跃, 直接落到底部共用波形段(目标恒 0, 可看停机是否真卸力) */
-            break;
-
-        case DJ_VF_RUNNING:
-#if DJ_VF_SPEED_MODE==0
-#if DJ_VF_AUTO_STEP==1
-            /* 自动阶跃: 每 DJ_VF_STEP_PERIOD_MS 在 0deg 与 DJ_VF_STEP_DEG 之间往返 */
-            if (now - s_djvf_step_tick >= DJ_VF_STEP_PERIOD_MS)
-            {
-                s_djvf_step_tick = now;
-                s_djvf_step_flag = (uint8_t)(!s_djvf_step_flag);
-                float step_angle = s_djvf_step_flag ? DJ_VF_STEP_DEG : 0.0f;
-                vofa.para.angle_target = step_angle; /* 同步暂存, 与 setAngle 保持一致 */
-            }
-#endif
-#else
-#if DJ_VF_AUTO_STEP_SPEED==1
-            /* 自动阶跃: 目标转速在 0 与 DJ_VF_SPEED_TGT 之间往返 */
-            if (now - s_djvf_step_tick >= DJ_VF_STEP_PERIOD_MS)
-            {
-                s_djvf_step_tick = now;
-                s_djvf_step_flag = (uint8_t)(!s_djvf_step_flag);
-                float step_rpm = s_djvf_step_flag ? DJ_VF_SPEED_TGT : 0.0f;
-                vofa.para.speed_target = step_rpm; /* 同步暂存, 与 setSpeed 保持一致 */
-            }
-#endif
-#endif
-            break;
-
-        default:
-            s_djvf_state = DJ_VF_WAIT_FB;
-            break;
-    }
-
-    /* 停机态与运行态都发波形(仅等首帧阶段不发): 保证 VOFA+ 数据流连续不断流 */
-    if ((s_djvf_state == DJ_VF_RUNNING || s_djvf_state == DJ_VF_STOP) &&
-        (now - s_djvf_wave_tick >= DJ_VF_WAVE_PERIOD_MS))
-    {
-        s_djvf_wave_tick = now;
-#if DJ_VF_SPEED_MODE==0
-        /* ANGLE 模式 6 通道:
-           ch0 目标角度(deg)  ch1 实际角度(deg)  ch2 角度环输出/限速(r/min)
-           ch3 实际转速(r/min) ch4 电流指令(mA)   ch5 角误差(deg) */
-        float ch[6];
-        ch[0] = vofa.para.angle_target;
-        ch[1] = DJ_VF_TEST_MOTOR->total_angle;
-        ch[2] = DJ_VF_TEST_MOTOR->PID_Angle.out;
-        ch[3] = (float)DJ_VF_TEST_MOTOR->speed;
-        ch[4] = (float)DJ_VF_TEST_MOTOR->setCurrent;
-        ch[5] = vofa.para.angle_target - DJ_VF_TEST_MOTOR->total_angle;
-        Vofa_SendFloats(&vofa, ch, 6);
-#else
-        /* SPEED 模式 6 通道:
-           ch0 目标转速(r/min) ch1 实际转速(r/min) ch2 电流指令(mA)
-           ch3 电流反馈(mA)     ch4 母线电压(V)     ch5 电机温度(degC) */
-        float ch[6];
-        ch[0] = vofa.para.speed_target;
-        ch[1] = (float)DJ_VF_TEST_MOTOR->speed;
-        ch[2] = (float)DJ_VF_TEST_MOTOR->setCurrent;
-        ch[3] = (float)DJ_VF_TEST_MOTOR->current;
-        ch[4] = (float)DJ_VF_TEST_MOTOR->voltage;
-        ch[5] = (float)DJ_VF_TEST_MOTOR->temperature;
-        Vofa_SendFloats(&vofa, ch, 6);
-#endif
-    }
-#endif
-
+    DJVofa_Debug_Run(now);
 #if servo_debug==1
     /* 舵机 0~270° 扫描: 上扫 -> 下扫 -> 越界钳位核对 -> 汇总, 循环往复。
        判据: 每步回读 CCR 折算脉宽, 与期望差 >20µs 当场 [FAIL]; 轮末 [PASS]/[FAIL] */
