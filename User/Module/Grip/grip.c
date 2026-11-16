@@ -169,7 +169,7 @@ Grip_Result_e Grip_Close(uint8_t force)
 }
 
 /**
-  * @brief  力度 -> 闭合角度: 夹爪仅有闭合(0°)与张开(270°)两种状态
+  * @brief  力度 -> 闭合角度: 夹爪仅有闭合(0°)与张开(180°)两种状态
   */
 uint16_t Grip_CloseAngle(uint8_t force)
 {

@@ -64,8 +64,8 @@ extern "C" {
 /**
  * @brief 放置区目标坐标 (Place Zone): 物块抓取后搬运到的释放位置
  */
-#define APP_PLACE_X_MM              0.0f
-#define APP_PLACE_Y_MM              40.0f
+#define APP_PLACE_X_MM              48.0f
+#define APP_PLACE_Y_MM              9.0f
 
 /**
  * @brief 软件安全限位范围 (Soft Limits): 防止误发超程坐标导致机械撞击
@@ -73,7 +73,7 @@ extern "C" {
 #define APP_XY_MIN_X_MM             0.0f
 #define APP_XY_MAX_X_MM             143.0f
 #define APP_XY_MIN_Y_MM             0.0f
-#define APP_XY_MAX_Y_MM             195.0f
+#define APP_XY_MAX_Y_MM             223.0f
 
 /* ========================================================================== */
 /*  【运动与执行器参数配置】进给速度、夹持力度与角度                            */

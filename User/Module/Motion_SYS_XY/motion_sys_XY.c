@@ -103,6 +103,7 @@ static uint8_t           s_sent_valid;     /* s_last_* 是否有效(Stop 后置 
 static float             s_jd;             /* junction_deviation = scv²(√2−1)/accel
                                               (Klipper toolhead.py:536 同式) */
 static uint16_t          s_watchdog;       /* 通信看门狗计数(仅 RUNNING 累加) */
+static uint16_t          s_runaway_ms;     /* 跑飞看门狗计时(ms) */
 static uint32_t          s_idle_enter_tick;/* 规划结束进入 IDLE 的时间戳 (用于 0.1mm 到位容差判定) */
 
 /* ========================================================================== */
@@ -334,6 +335,7 @@ static void MS_XY_TripFault(void)
   s_q_count = 0U;
   s_active_valid = 0U;
   s_quiet_ms = 0U;
+  s_runaway_ms = 0U;
   s_tail_x = s_cmd_x;   /* 参考终点 = 最后下发的目标 */
   s_tail_y = s_cmd_y;
   s_state = (uint8_t)MS_XY_FAULT;
@@ -371,6 +373,7 @@ void MotionSys_XY_Init(void)
   s_sent_valid = 1U;
   s_streamed = 0U;
   s_watchdog = 0U;
+  s_runaway_ms = 0U;
 
 #if (MS_XY_ZERO_ON_INIT == 1)
   /* 两电机编码器清零: 电机当前物理位置即 (0,0) 原点, 坐标系自洽 */
@@ -402,6 +405,35 @@ void MotionSys_XY_Enable(bool en)
   StepMotor_Enable(&StepMotor_ZDT[0], en);
   StepMotor_Enable(&StepMotor_ZDT[1], en);
   s_enabled = en ? 1U : 0U;
+}
+
+/* 起步前确认两台驱动器 QPos 参数(F1: raF=1 绝对)已生效。
+ * 上电首次 F1 可能因驱动器未就绪被丢弃 -> 0xFC 按相对模式累加跑飞。
+ * 返回 1=两轴均确认(status=0x02)；0=重试后仍未确认。
+ * 主循环上下文调用，最坏阻塞 MS_XY_F1_TRY*MS_XY_F1_WAIT_MS (~150ms)。*/
+static uint8_t MS_XY_EnsureAbsReady(void)
+{
+  MotionSys_XY_Enable(true);
+  for (uint8_t i = 0U; i < MS_XY_F1_TRY; i++)
+  {
+    uint32_t n0 = StepMotor_ZDT[0].f1_count;
+    uint32_t n1 = StepMotor_ZDT[1].f1_count;
+    uint32_t t0 = SysTime_GetMs();
+
+    Emm_V5_Set_QPos_Params(MS_XY_MOTOR_A_ADDR, MS_XY_QPOS_VEL_RPM, MS_XY_QPOS_ACC, 1U, false);
+    Emm_V5_Set_QPos_Params(MS_XY_MOTOR_B_ADDR, MS_XY_QPOS_VEL_RPM, MS_XY_QPOS_ACC, 1U, false);
+
+    while ((SysTime_GetMs() - t0) < MS_XY_F1_WAIT_MS)
+    {
+      if (StepMotor_ZDT[0].f1_count != n0 && StepMotor_ZDT[1].f1_count != n1) { break; }
+    }
+    if (StepMotor_ZDT[0].f1_count != n0 && StepMotor_ZDT[1].f1_count != n1 &&
+        StepMotor_ZDT[0].f1_status == 0x02U && StepMotor_ZDT[1].f1_status == 0x02U)
+    {
+      return 1U;
+    }
+  }
+  return 0U;
 }
 
 MotionSys_XY_Result_e MotionSys_XY_MoveTo(float x, float y, float feed)
@@ -446,6 +478,15 @@ MotionSys_XY_Result_e MotionSys_XY_MoveTo(float x, float y, float feed)
   if (d < (MS_XY_RESOLUTION_MM * 0.5f))
   {
     return MS_XY_OK; /* 移动距离小于半个分辨率单位(0.05mm), 视为已在目标点, 省总线 */
+  }
+
+  /* 仅当从空闲起步(队列空、无活动段)时确认绝对模式；运动中后续段沿用已确认状态 */
+  if (s_state == (uint8_t)MS_XY_IDLE && s_q_count == 0U && s_active_valid == 0U)
+  {
+    if (!MS_XY_EnsureAbsReady())
+    {
+      return MS_XY_ERR_BUSY; /* 无法确认绝对模式：拒绝起步，避免跑飞 */
+    }
   }
 
   primask = __get_PRIMASK();
@@ -549,6 +590,7 @@ void MotionSys_XY_Stop(void)
   s_sent_valid = 0U;    /* 下次运动强制重发首拍目标 */
   s_streamed = 0U;
   s_watchdog = 0U;
+  s_runaway_ms = 0U;
   s_state = (uint8_t)MS_XY_IDLE; /* 同时清除 FAULT */
   s_idle_enter_tick = SysTime_GetMs();
   __set_PRIMASK(primask);
@@ -583,6 +625,36 @@ void MotionSys_XY_Tick(void)
         return;
       }
     }
+  }
+
+  /* ---- 跑飞看门狗: 运动中实测位置偏离指令位置 > 20mm 持续 200ms -> 触发 FAULT 保护 ---- */
+  if (s_state == (uint8_t)MS_XY_RUNNING && s_active_valid)
+  {
+    float cur_x, cur_y;
+    MotionSys_XY_GetActualPos(&cur_x, &cur_y);
+    float err_x = cur_x - s_cmd_x;
+    float err_y = cur_y - s_cmd_y;
+    if (err_x < 0.0f) { err_x = -err_x; }
+    if (err_y < 0.0f) { err_y = -err_y; }
+
+    if (err_x > 20.0f || err_y > 20.0f)
+    {
+      s_runaway_ms = (uint16_t)(s_runaway_ms + MS_XY_TICK_MS);
+      if (s_runaway_ms >= 200U)
+      {
+        s_runaway_ms = 0U;
+        MS_XY_TripFault();
+        return;
+      }
+    }
+    else
+    {
+      s_runaway_ms = 0U;
+    }
+  }
+  else
+  {
+    s_runaway_ms = 0U;
   }
 
   /* ---- 队列尚未有活动段: lookahead 攒批窗口(仿 Klipper flush 时机) ---- */

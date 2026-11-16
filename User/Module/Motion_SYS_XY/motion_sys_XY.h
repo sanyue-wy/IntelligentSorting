@@ -92,9 +92,12 @@ extern "C" {
                                      出并入弯道速度的机会, 对应 Klipper 的
                                      0.15s lookahead flush 思想)                */
 
-/* 软限位: 默认关闭(先做运动验证; 上机前建议打开, 越界按 Klipper 方式报错
-   而不是静默裁剪) */
-#define MS_XY_LIMITS_ENABLE 0
+/* 起步前确认 QPos 绝对模式(F1/raF=1)已生效: 重试次数与单次等待 */
+#define MS_XY_F1_TRY        3U
+#define MS_XY_F1_WAIT_MS    50U
+
+/* 软限位: 越界按 Klipper 方式报错而不是静默裁剪 */
+#define MS_XY_LIMITS_ENABLE 1
 #define MS_XY_X_MIN   0.0f
 #define MS_XY_X_MAX   143.0f
 #define MS_XY_Y_MIN   0.0f
