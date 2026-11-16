@@ -61,6 +61,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/Middleware/Driver/UART/drv_uart_debug.c
     User/Middleware/Driver/USB/drv_usb_debug.c
     User/Device/Tool/Debug_vofa/vofa_debug.c
+    User/Device/StepMotor/stepmotor_debug.c
     User/APP/debug.c
     User/APP/task_it.c
     User/Module/Motion_SYS_XY/motion_sys_XY.c
