@@ -7,6 +7,7 @@
 #include "task_it.h"
 #include <string.h>
 #include "debug_shared.h"
+#include "drv_uart_debug.h"
 
 
 /*==============================================================================
@@ -470,9 +471,6 @@ static uint32_t s_fmt_fail    = 0U;   /* 失败步骤统计 */
 #endif
 
 /* Private function prototypes -----------------------------------------------*/
-#if uart_debug==1
-static void Debug_UartRxCallback(UART_PortObject *port, uint8_t *data, uint16_t size);
-#endif
 #if usb_debug==1
 static void Debug_UsbRxCallback(uint8_t *buf, uint16_t len);
 #endif
@@ -528,16 +526,6 @@ static void HostComm_PrintDiag(void)
 /* Exported functions ---------------------------------------------------------*/
 
 
-#if uart_debug==1
-/**
-  * @brief  USART1 接收回调(中断上下文): 原样回显, 方便串口助手手动发字节验证
-  * @note   DMA 发送非阻塞; 上一帧没发完则本段丢弃
-  */
-static void Debug_UartRxCallback(UART_PortObject *port, uint8_t *data, uint16_t size)
-{
-  (void)UART_Port_Send(port, data, size);
-}
-#endif
 
 #if usb_debug==1
 /**
@@ -937,11 +925,7 @@ void debug_init(void)
     can1_bus.on_rx = Debug_CanRxCallback;     /* 挂兜底回调, 收任意帧都缓存 */
 #endif
 
-#if uart_debug==1
-    /* 手动验证: 串口助手(115200) 发任意字节, 应原样回显 */
-    uart1_port.on_rx = Debug_UartRxCallback;
-    UART_Port_Printf(&uart1_port, "[uart] init ok\r\n");
-#endif
+    UART_Debug_Init();
 
 #if usb_debug==1
     /* USB 设备已在 MX_USB_DEVICE_Init 初始化(必须先于 debug_init),
@@ -1144,22 +1128,7 @@ void debug_run(void)
     (void)now; /* 所有层都关闭时消 unused 警告 */
 #endif
 
-#if uart_debug==1
-    {
-        static uint32_t s_last = 0;
-        if (now - s_last >= 1000U)
-        {
-            s_last = now;
-            /* irq_count 每秒应 +1000 左右, 否则 TIM7 中断有问题 */
-            UART_Port_Printf(&uart1_port,
-                             "[uart] ok | tx=%lu rx=%lu err=%lu | tick_ms=%lu\r\n",
-                             (unsigned long)uart1_port.stats.tx_count,
-                             (unsigned long)uart1_port.stats.rx_count,
-                             (unsigned long)(uart1_port.stats.rx_error + uart1_port.stats.err_count),
-                             (unsigned long)TIM_Timer_GetIrqCount(&tim7_timer));
-        }
-    }
-#endif
+    UART_Debug_Run(now);
 
 #if can_debug==1
     {

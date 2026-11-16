@@ -58,6 +58,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     User/Middleware/Driver/PWM/drv_pwm.c
     User/APP/app.c
     User/Middleware/Driver/CAN/drv_can_debug.c
+    User/Middleware/Driver/UART/drv_uart_debug.c
     User/APP/debug.c
     User/APP/task_it.c
     User/Module/Motion_SYS_XY/motion_sys_XY.c
