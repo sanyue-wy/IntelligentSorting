@@ -78,10 +78,16 @@ extern "C" {
 /* 到位判定: |角度误差| <= 该值(度)视为到位 (设为 1.5°, 兼顾对准精度与到位判断的干脆性) */
 #define STORAGE_ARRIVE_DEG       1.5f
 
-/* 角度环死区(度): 误差进入该带后目标被拉到实测值、输出归零,
-   收尾不再较劲, 消除纯 P 位置环在收敛末段的抖动/过冲;
-   必须大于 STORAGE_ARRIVE_DEG, 否则死区内仍可能来回穿越容差导致保持计时反复重置 */
-#define STORAGE_ANGLE_DEADBAND   3.0f
+/* 角度环死区(度): 误差进入该带后目标被拉到实测值、P 项归零,
+   收尾不再较劲, 消除纯 P 位置环在收敛末段的抖动/过冲。
+   必须严格小于 STORAGE_ARRIVE_DEG: 死区内输出被清零, 若死区大于到位容差,
+   盘会停在"死区边界内、到位容差外"的区间, 到位判定永不成立 -> 8s 超时 FAULT */
+#define STORAGE_ANGLE_DEADBAND   1.0f
+
+/* 编译期约束: 死区必须小于到位容差(留 0.5° 裕量防过冲) */
+_Static_assert(STORAGE_ANGLE_DEADBAND >= 0.0f, "deadband must be non-negative");
+_Static_assert(STORAGE_ANGLE_DEADBAND < STORAGE_ARRIVE_DEG,
+               "STORAGE_ANGLE_DEADBAND must be strictly smaller than STORAGE_ARRIVE_DEG");
 
 /* 到位判定: 速度低于该值(r/min, 减速前)且误差在容差内(收尾防过冲, 30 RPM 对应盘面约 1.5 RPM) */
 #define STORAGE_ARRIVE_SPEED     30.0f

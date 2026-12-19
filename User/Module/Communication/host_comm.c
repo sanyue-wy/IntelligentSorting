@@ -454,16 +454,17 @@ static void Host_AuxErr(uint16_t bit, const char *what)
 }
 
 /* 储物盘返回码 -> 错误位: 无反馈/未初始化归 INTERNAL(查 CAN 与初始化顺序),
-   槽位越界归 PARAM, 忙/故障归 INTERNAL(上一次未了结, 需清报警) */
+   槽位越界归 PARAM, 忙归 QUEUE(瞬时状态, 非硬件故障; 上一次旋转未结束),
+   故障归 INTERNAL(上一次未了结, 需清报警) */
 static uint16_t Host_StorageErrBits(Storage_Result_e ret)
 {
   switch (ret)
   {
   case STORAGE_OK:             return 0U;
   case STORAGE_ERR_PARAM:      return HOST_ERR_PARAM;
+  case STORAGE_ERR_BUSY:       return HOST_ERR_QUEUE;
   case STORAGE_ERR_NOT_INIT:
   case STORAGE_ERR_NO_FEEDBACK:
-  case STORAGE_ERR_BUSY:
   case STORAGE_ERR_FAULT:
   default:                     return HOST_ERR_INTERNAL;
   }
@@ -625,7 +626,7 @@ static void HostComm_Dispatch(const HostCmd_t *cmd, uint32_t now)
     }
   }
 
-  /* --- bit7 / 辅助机构 (托盘/储物格分度, Byte 23-25) ---
+  /* --- bit7 / 辅助机构 (托盘/储物格分度, Byte 23-27) ---
      返回码必须接住: 储物盘在无 CAN 反馈 / 未初始化 / 槽位越界 / 忙 时会
      直接拒绝下发, 丢弃返回码会让上位机只看到正常 ACK 却纹丝不动, 无从排查 */
   if ((cmd->flags & HOST_FLAG_AUX) || cmd->tray_cmd != HOST_TRAY_HOLD || cmd->storage_cmd != HOST_STORAGE_HOLD)
@@ -642,6 +643,13 @@ static void HostComm_Dispatch(const HostCmd_t *cmd, uint32_t now)
       if (Tray_Home() != TRAY_OK)
       {
         Host_AuxErr(HOST_ERR_INTERNAL, "tray home");
+      }
+    }
+    else if (cmd->tray_cmd == HOST_TRAY_SET_ANGLE)
+    {
+      if (Tray_RotateTo(cmd->tray_angle_deg) != TRAY_OK)
+      {
+        Host_AuxErr(HOST_ERR_INTERNAL, "tray set angle");
       }
     }
 
@@ -1276,8 +1284,22 @@ static void HostComm_OnFrame(const uint8_t *f)
      MOTION_VALID/GRIP_VALID 决定坐标/夹爪是否生效, 由 Dispatch 门控 */
   if (f[19] > HOST_GRIP_CLOSE ||
       f[22] > HOST_Z_DOWN ||
-      f[23] > HOST_TRAY_HOME ||
+      f[23] > HOST_TRAY_SET_ANGLE ||
       f[24] > HOST_STORAGE_GOTO_SLOT)
+  {
+    s_stats.rx_rej++;
+    Host_ErrSet(HOST_ERR_PARAM);
+    return;
+  }
+
+  /* 托盘任意角度命令必须是独立 AUX 指令, 避免和其它机构动作混发;
+     角度越界在协议层拒绝(Tray_RotateTo 的模块接口仍保留钳位语义)。 */
+  if (f[23] == HOST_TRAY_SET_ANGLE &&
+      ((f[4] != HOST_FLAG_AUX) ||
+       (f[19] != HOST_GRIP_HOLD) ||
+       (f[22] != HOST_Z_HOLD) ||
+       (f[24] != HOST_STORAGE_HOLD) ||
+       (H_GetU16(&f[26]) > HOST_TRAY_ANGLE_MAX)))
   {
     s_stats.rx_rej++;
     Host_ErrSet(HOST_ERR_PARAM);
@@ -1302,6 +1324,7 @@ static void HostComm_OnFrame(const uint8_t *f)
   cmd.tray_cmd      = f[23];
   cmd.storage_cmd   = f[24];
   cmd.storage_param = f[25];
+  cmd.tray_angle_deg = H_GetU16(&f[26]);
 
   s_fifo[s_fifo_head % HOST_CMD_FIFO_LEN] = cmd;
   s_fifo_head++; /* 先写数据后推进 head: 消费者可见性保证(中断不嵌套本回调) */
@@ -1378,6 +1401,7 @@ void HostComm_PackCmd(uint8_t out_frame[HOST_FRAME_LEN], const HostCmd_t *cmd)
   out_frame[23] = cmd->tray_cmd;
   out_frame[24] = cmd->storage_cmd;
   out_frame[25] = cmd->storage_param;
+  H_PutU16(&out_frame[26], cmd->tray_angle_deg);
 }
 
 bool HostComm_UnpackStatus(const uint8_t in_frame[HOST_FRAME_LEN], HostStatus_t *out_status)

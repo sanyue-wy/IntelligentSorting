@@ -76,8 +76,7 @@ void FullMotion_Debug_Init(void)
 {
     /* 全程运动自检: 闭环步进(CoreXY) + 夹爪双舵机 + 旋转托盘 + 旋转储物盘(3508) */
     MotionSys_XY_Init();
-    Grip_Init();
-    Grip_Close(100U); /* 初始闭合夹爪, 避免移动过程中碰撞 */
+    Grip_Init(); /* 上电姿态: Z 抬起 + 夹爪张开 */
     Tray_Init();
     DJ_Init(STORAGE_MOTOR, STORAGE_MOTOR_CAN_ID, M3508, PID_METHOD);
     Storage_Init(STORAGE_MOTOR);
@@ -146,9 +145,9 @@ void FullMotion_Debug_Run(uint32_t now)
                 /* 3. 建立 XY 当前位置为原点 (0, 0) */
                 MotionSys_XY_SetPosition(0.0f, 0.0f);
 
-                /* 4. 舵机机构上电安全姿态: Z 轴升起, 夹爪闭合(防移动碰撞), 托盘回 0 */
+                /* 4. 舵机机构上电安全姿态: Z 轴升起, 夹爪张开, 托盘回 0 */
                 Grip_ZUp();
-                Grip_Close(100U);
+                Grip_Open();
                 Tray_RotateTo(0U);
 
                 s_fmt_sent = 1U;

@@ -82,15 +82,15 @@ void Grip_Init(void)
 
   s_z_angle   = GRIP_Z_SAFE_DEG;
   s_z_busy    = 0U;
-  s_jaw_angle = GRIP_JAW_CLOSE_DEG;
-  s_jaw_open  = 0U;
-  s_jaw_force = 100U;
+  s_jaw_angle = GRIP_JAW_OPEN_DEG;
+  s_jaw_open  = 1U;
+  s_jaw_force = 0U;
   s_jaw_busy  = 0U;
   s_inited    = 1U;
 
-  /* 上电姿态: Z 抬起不挡 XY 行程, 夹爪闭合(0°)防移动碰撞 */
+  /* 上电姿态: Z 抬起不挡 XY 行程, 夹爪张开(180°)保持初始张开状态 */
   (void)Grip_MoveZ(GRIP_Z_SAFE_DEG);
-  (void)Grip_Close(100U);
+  (void)Grip_Open();
 }
 
 /**

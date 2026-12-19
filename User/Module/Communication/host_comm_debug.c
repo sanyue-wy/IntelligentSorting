@@ -79,7 +79,7 @@ static void HostComm_PrintDiag(void)
 #if host_debug==1 && HT_AUTO_TEST==1
 /**
   * @brief  组一帧下行命令并经 USB 发出(模拟上位机)
-  * @note   小端布局与 host_comm.h 协议一致; RESERVED[10] 填 0(代替 CRC);
+  * @note   小端布局与 host_comm.h 协议一致; 无效/可选字段填 0;
   *         发送失败(BUSY/未枚举)计入 usb0.stats, 打印 [FAIL]
   */
 static void HostTest_Send(uint8_t flags, int32_t x_um, int32_t y_um,
@@ -107,7 +107,7 @@ static void HostTest_Send(uint8_t flags, int32_t x_um, int32_t y_um,
   ht_frame[19]  = grip_cmd;                           /* GRIP_CMD */
   ht_frame[20]  = 0U;                                 /* TIMEOUT 低字节: 0=不检查 */
   ht_frame[21]  = 0U;
-  for (uint8_t i = 22U; i < HOST_FRAME_LEN; i++)      /* RESERVED[10] 填 0 */
+  for (uint8_t i = 22U; i < HOST_FRAME_LEN; i++)      /* 可选动作字段默认填 0 */
   {
     ht_frame[i] = 0U;
   }

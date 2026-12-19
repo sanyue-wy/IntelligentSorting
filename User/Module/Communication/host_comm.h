@@ -15,7 +15,12 @@
  *            [19] 1  GRIP_CMD  0保持 1张开 2闭合(GRIP_VALID 时有效)
  *            [20] 2  TIMEOUT   本条命令超时, u16, ms (0=本条不检查, 且不解除
  *                             既有检查; 显式>0 时以最新一条为准)
- *            [22] 10 RESERVED  填 0(代替 CRC)
+ *            [22] 1  Z_CMD     0保持 1上升 2下降
+ *            [23] 1  TRAY_CMD  0保持 1摆角 2回零 3设置角度
+ *            [24] 1  STORAGE_CMD 储物盘动作
+ *            [25] 1  STORAGE_PARAM 储物盘参数
+ *            [26] 2  TRAY_ANGLE_DEG 托盘目标角度(u16, 小端; TRAY_CMD=3时有效)
+ *            [28] 4  RESERVED  填 0
  *          注: 速度(SPEED)与夹爪力度(GRIP_FORCE)已从协议移除, 改由
  *          下位机固件参数决定: HOST_MOVE_FEED / HOST_GRIP_FORCE。
  *
@@ -37,7 +42,10 @@
  *            [25] 1  PROGRESS  0~100, 参考位置沿当前运动段(起点->目标)投影比例
  *            [26] 1  RESULT_FLAGS 任务结果位(见 HOST_RES_*)
  *            [27] 1  FAIL_STAGE  失败阶段(见 HOST_STAGE_*)
- *            [28] 4  RESERVED  填 0(代替 CRC)
+ *            [28] 1  Z_STATE   Z 轴状态
+ *            [29] 1  TRAY_STATE 托盘状态
+ *            [30] 1  STORAGE_SLOT 储物盘槽位
+ *            [31] 1  RESERVED  填 0
  *
  *          ===== 关键语义(仿 Klipper / Moonraker) =====
  *            - ACK 受理制   <- Klipper gcode: 帧校验通过并受理(入命令队列)
@@ -124,8 +132,10 @@ extern "C" {
 
 /* ---- 下行 TRAY_CMD (Byte 23) ---- */
 #define HOST_TRAY_HOLD     0U    /* 保持 */
-#define HOST_TRAY_SHAKE    1U    /* 托盘震动 / 翻转 (抖料) */
-#define HOST_TRAY_HOME     2U    /* 托盘复位至原点 (0°) */
+#define HOST_TRAY_SHAKE       1U    /* 托盘震动 / 翻转 (抖料) */
+#define HOST_TRAY_HOME        2U    /* 托盘复位至原点 (TRAY_HOME_DEG) */
+#define HOST_TRAY_SET_ANGLE   3U    /* 托盘定位到 Byte 26..27 指定角度 */
+#define HOST_TRAY_ANGLE_MAX   270U  /* 托盘舵机角度上限(度) */
 
 /* ---- 下行 STORAGE_CMD (Byte 24) ---- */
 #define HOST_STORAGE_HOLD      0U /* 保持 */
@@ -247,6 +257,7 @@ typedef struct
   uint8_t  tray_cmd;      /* Byte 23: 托盘动作指令 (HOST_TRAY_*) */
   uint8_t  storage_cmd;   /* Byte 24: 储物格动作指令 (HOST_STORAGE_*) */
   uint8_t  storage_param; /* Byte 25: 储物格参数 (槽位 0~5) */
+  uint16_t tray_angle_deg;/* Byte 26..27: 托盘目标角度(度, HOST_TRAY_SET_ANGLE 时有效) */
 } HostCmd_t;
 
 /* 上行状态帧解析结果(供上位机或外部调用解包) */

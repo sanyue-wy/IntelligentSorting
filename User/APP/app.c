@@ -10,6 +10,7 @@
 #include "motion_sys_XY.h"
 #include "grip.h"
 #include "tray.h"
+#include "storage.h"
 #include "drv_uart.h"
 #include "drv_tim.h"
 #include <stdio.h>
@@ -223,9 +224,7 @@ void App_Poll(void)
         {
             Tray_Init();
             Tray_Home();
-            Grip_Init();
-            Grip_ZUp();
-            Grip_Close(APP_GRIP_FORCE_PCT); /* 闭合防移动干涉 */
+            Grip_Init(); /* 上电姿态: Z 抬起 + 夹爪张开 */
             s_app.sub_step = 1U;
             break;
         }
@@ -361,10 +360,10 @@ void App_Poll(void)
         break;
 
     case APP_STATE_GRIP_DOWN:
-        /* 阶段 5: 到达坐标点, 先 Z 轴下潜, 再夹爪打开 */
+        /* 阶段 5: 到达坐标点, 夹爪保持初始张开状态, Z 轴下潜 */
         if (s_app.sub_step == 0U)
         {
-            Grip_ZDown(); /* 先 Z 轴下潜, 夹爪维持闭合防碰撞 */
+            Grip_ZDown(); /* 夹爪维持张开, Z 轴下潜到取件位 */
             s_app.sub_step = 1U;
             break;
         }
@@ -382,26 +381,7 @@ void App_Poll(void)
                 }
                 break;
             }
-            /* Z 轴下潜到位, 打开夹爪 */
-            Grip_Open();
-            s_app.sub_step = 2U;
-            break;
-        }
-        if (s_app.sub_step == 2U)
-        {
-            if (Grip_JawIsBusy())
-            {
-                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 2U))
-                {
-#if (APP_DEBUG_PRINT == 1)
-                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Grip open timeout!\r\n");
-#endif
-                    HostComm_ReportFail(HOST_STAGE_GRIP, HOST_ERR_TIMEOUT);
-                    App_SetState(APP_STATE_ERROR);
-                }
-                break;
-            }
-            /* 夹爪张开到位, 进入闭合抓取阶段 */
+            /* Z 轴下潜到位, 直接进入闭合抓取阶段 */
             App_SetState(APP_STATE_GRIP_CLOSE);
             break;
         }
@@ -448,8 +428,8 @@ void App_Poll(void)
             HostComm_ReportFail(HOST_STAGE_GRIP, HOST_ERR_GRIPFAIL);
             s_app.has_task = false;
 
-            /* 夹爪安全复位 (闭合并抬起, 防碰撞) */
-            Grip_Close(APP_GRIP_FORCE_PCT);
+            /* 夹爪安全复位 (张开并抬起, 回到初始姿态) */
+            Grip_Open();
             Grip_ZUp();
             App_SetState(APP_STATE_GRIP_FAIL);
         }
@@ -529,33 +509,14 @@ void App_Poll(void)
         break;
 
     case APP_STATE_RELEASE:
-        /* 阶段 11: 放置区工件释放: 到位后先下潜 -> 开爪释放 -> 合爪 -> 抬起 -> 再移动归位 */
+        /* 阶段 11: 放置区工件释放: 到位后直接开爪 -> 抬起 -> 再移动归位 */
         if (s_app.sub_step == 0U)
         {
-            Grip_ZDown(); /* 1. 先 Z 轴下潜 */
+            Grip_Open(); /* 1. 打开夹爪释放工件 */
             s_app.sub_step = 1U;
             break;
         }
         if (s_app.sub_step == 1U)
-        {
-            if (Grip_ZIsBusy())
-            {
-                if (now - s_app.state_tick >= APP_TIMEOUT_GRIP_MS)
-                {
-#if (APP_DEBUG_PRINT == 1)
-                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Release Z down timeout!\r\n");
-#endif
-                    HostComm_ReportFail(HOST_STAGE_PLACE, HOST_ERR_TIMEOUT);
-                    App_SetState(APP_STATE_ERROR);
-                }
-                break;
-            }
-            /* 2. Z 轴下潜到位, 打开夹爪释放工件 */
-            Grip_Open();
-            s_app.sub_step = 2U;
-            break;
-        }
-        if (s_app.sub_step == 2U)
         {
             if (Grip_JawIsBusy())
             {
@@ -569,35 +530,16 @@ void App_Poll(void)
                 }
                 break;
             }
-            /* 3. 开爪到位, 闭合夹爪防移动干涉 */
-            Grip_Close(APP_GRIP_FORCE_PCT);
-            s_app.sub_step = 3U;
-            break;
-        }
-        if (s_app.sub_step == 3U)
-        {
-            if (Grip_JawIsBusy())
-            {
-                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 3U))
-                {
-#if (APP_DEBUG_PRINT == 1)
-                    UART_Port_Printf(&uart1_port, "[app] [FAIL] Release jaw close timeout!\r\n");
-#endif
-                    HostComm_ReportFail(HOST_STAGE_PLACE, HOST_ERR_TIMEOUT);
-                    App_SetState(APP_STATE_ERROR);
-                }
-                break;
-            }
-            /* 4. 合爪到位, 安全抬起 Z 轴 */
+            /* 2. 开爪到位(释放完成), 安全抬起 Z 轴 */
             Grip_ZUp();
-            s_app.sub_step = 4U;
+            s_app.sub_step = 2U;
             break;
         }
-        if (s_app.sub_step == 4U)
+        if (s_app.sub_step == 2U)
         {
             if (Grip_ZIsBusy())
             {
-                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 4U))
+                if (now - s_app.state_tick >= (APP_TIMEOUT_GRIP_MS * 3U))
                 {
 #if (APP_DEBUG_PRINT == 1)
                     UART_Port_Printf(&uart1_port, "[app] [FAIL] Release Z up timeout!\r\n");
@@ -607,7 +549,7 @@ void App_Poll(void)
                 }
                 break;
             }
-            /* 5. Z 轴抬起安全高度到位, 然后再启动 XY 移动归位机械原点 */
+            /* 3. Z 轴抬起安全高度到位, 然后再启动 XY 移动归位机械原点 */
 #if (APP_DEBUG_PRINT == 1)
             UART_Port_Printf(&uart1_port, "[app] Released and retracted! Returning home (%.2f, %.2f)...\r\n",
                              APP_HOME_X_MM, APP_HOME_Y_MM);
@@ -695,6 +637,37 @@ bool App_OnHostCommand(const HostCmd_t *cmd)
     /* 急停锁存期拒绝其他命令 */
     if (s_app.estop_latched)
     {
+        return true;
+    }
+
+    /* 独立托盘角度微调: 仅应用待机且 XY/夹爪/储物盘空闲时允许。
+       托盘自身正在转动时允许新目标覆盖旧目标, 便于上位机连续微调。 */
+    if (cmd->tray_cmd == HOST_TRAY_SET_ANGLE)
+    {
+        if ((s_app.state != APP_STATE_IDLE) || s_app.has_task ||
+            MotionSys_XY_IsBusy() || Grip_IsBusy() || Storage_IsBusy())
+        {
+#if (APP_DEBUG_PRINT == 1)
+            UART_Port_Printf(&uart1_port,
+                             "[app] Tray angle rejected: app/mechanism busy (state=%u)\r\n",
+                             (unsigned int)s_app.state);
+#endif
+            return true; /* 消费命令, 不让它绕过 APP 安全门禁下沉到通用分发 */
+        }
+
+        if (Tray_RotateTo(cmd->tray_angle_deg) == TRAY_OK)
+        {
+#if (APP_DEBUG_PRINT == 1)
+            UART_Port_Printf(&uart1_port, "[app] Tray target angle: %u deg\r\n",
+                             (unsigned int)cmd->tray_angle_deg);
+#endif
+        }
+        else
+        {
+#if (APP_DEBUG_PRINT == 1)
+            UART_Port_Printf(&uart1_port, "[app] Tray angle command failed\r\n");
+#endif
+        }
         return true;
     }
 
